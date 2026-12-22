@@ -539,6 +539,9 @@ def main():
         assert row_enr[0].startswith("extract-2:") and row_enr[1] and row_enr[2] is not None and row_enr[3] is not None, row_enr
         r_nodown = run_sift(binary, ["--home", str(sha_home), "index", "--source", "sha", "--root", str(sha_src), "--file", str(exif_jpg), "--attributes", "none", "--verify"], env=sha_env)
         assert r_nodown.returncode == 0, r_nodown.stderr
+        nodown_run = json.loads(r_nodown.stdout)["run_id"]
+        nd_logs = json.loads(run_sift(binary, ["--home", str(sha_home), "logs", "--run-id", nodown_run], env=sha_env).stdout)
+        assert any(e["stage"] == "file_updated" and e["detail"].get("sha_only") is False for e in nd_logs["entries"]), nd_logs
         row_after = conn_sha.execute("SELECT policy, captured, lat, lon FROM assets WHERE hash=?", (exif_sha,)).fetchone()
         assert row_after == row_enr, (row_after, row_enr)
         conn_sha.close()
@@ -575,6 +578,15 @@ def main():
         md_sha = hashlib.sha256(md_doc.read_bytes()).hexdigest()
         md_asset = json.loads(run_sift(binary, ["--home", str(app_home), "asset", md_sha], env=app_env).stdout)
         assert md_asset["policy"] == "sha-only" and md_asset["attributes"]["populated"] == []
+        # Deferred visual_embed photo must not block a doc-only --max-files 1 run without SIFT_MODELS.
+        def_src = base / "def_src"
+        def_src.mkdir()
+        def_home = base / "def_home"
+        def_home.mkdir(mode=0o700)
+        make_sized_txt(def_src / "aaa_big.txt", "LARGE_TXT_FIRST", 50_000)
+        Image.new("RGB", (64, 64), (10, 20, 30)).save(def_src / "zzz_small.jpg", format="JPEG")
+        r_def = run_sift(binary, ["--home", str(def_home), "index", "--source", "df", "--root", str(def_src), "--sort", "size-desc", "--max-files", "1", "--attributes", "native_text,visual_embed"], env=app_env)
+        assert r_def.returncode == 0 and json.loads(r_def.stdout)["counts"]["indexed"] == 1, r_def.stderr
         # Dry-run matrix for global native_text,ocr,visual_embed across photo + txt.
         r_gdry = run_sift(binary, ["--home", str(app_home), "index", "--source", "app", "--root", str(sha_src), "--file", str(exif_jpg), "--file", str(txt_doc), "--attributes", "native_text,ocr,visual_embed", "--dry-run"], env=app_env)
         assert r_gdry.returncode == 0, r_gdry.stderr
@@ -614,7 +626,17 @@ def main():
         assert r_lv_live.returncode == 0, r_lv_live.stderr
         lv_live = json.loads(r_lv_live.stdout)
         assert lv_live["source_db"] == "staged_live_workdir" and lv_live["active_lock"] is True
-        assert any(e["stage"] == "complete" for e in lv_live["entries"])
+        assert any(e["stage"] == "staged_ready" for e in lv_live["entries"])
+        # Initial-run lock WITHOUT sift-staged.json -> sift logs returns CATALOG_LOCKED; --live does not create missing work_dir.
+        init_share = base / "init_lock_share"
+        init_share.mkdir(mode=0o755)
+        (init_share / "sift.lock").write_text('{"pid":99997,"mode":"staged"}\n')
+        missing_wd = base / "never_created_workdir"
+        r_il = run_sift(binary, ["--home", str(init_share), "logs"], env=sha_env)
+        assert r_il.returncode == 1 and json.loads(r_il.stderr)["code"] == "CATALOG_LOCKED", r_il.stderr
+        r_il_live = run_sift(binary, ["--home", str(init_share), "--work-dir", str(missing_wd), "logs", "--live"], env=sha_env)
+        assert r_il_live.returncode == 1 and json.loads(r_il_live.stderr)["code"] == "CATALOG_LOCKED", r_il_live.stderr
+        assert not missing_wd.exists(), "read-only logs --live must not create missing work-dir"
         # Remove stale lock and resume -> prior run logs are preserved and published to share.
         lv_lock.unlink()
         r_lv2 = run_sift(binary, ["--home", str(live_home), "--storage", "staged", "--work-dir", str(live_work), "index", "--source", "lv", "--root", str(live_share), "--allow-home-in-root", "--min-size", "1M", "--sort", "size-desc", "--max-files", "3", "--attributes", "none", "--debug"], env=sha_env)

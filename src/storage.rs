@@ -174,10 +174,11 @@ fn ensure_private_local_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn resolve_work_dir(
+fn resolve_work_dir_inner(
     home: &Path,
     explicit_work_dir: Option<&Path>,
     root_for_write: Option<&Path>,
+    create_if_missing: bool,
 ) -> Result<PathBuf> {
     let raw = if let Some(w) = explicit_work_dir {
         w.to_path_buf()
@@ -195,8 +196,28 @@ pub fn resolve_work_dir(
     if let Some(root) = root_for_write {
         separate(&work, root)?;
     }
-    ensure_private_local_dir(&work)?;
+    if create_if_missing {
+        ensure_private_local_dir(&work)?;
+    } else if work.exists() {
+        let md = work.symlink_metadata()?;
+        ensure!(
+            md.file_type().is_dir() && !md.file_type().is_symlink(),
+            "invalid: work-dir must be a regular directory"
+        );
+        ensure!(
+            md.mode() & 0o077 == 0 && md.uid() == unsafe { libc::geteuid() },
+            "invalid: local work-dir must be owner-only (0700)"
+        );
+    }
     Ok(work)
+}
+
+pub fn resolve_work_dir(
+    home: &Path,
+    explicit_work_dir: Option<&Path>,
+    root_for_write: Option<&Path>,
+) -> Result<PathBuf> {
+    resolve_work_dir_inner(home, explicit_work_dir, root_for_write, true)
 }
 
 pub fn validate_home_for_index(
@@ -387,22 +408,38 @@ pub fn prepare_staged_write(home: &Path, work_dir: &Path) -> Result<StagedWriteS
     })
 }
 
-pub fn publish_staged_write(session: StagedWriteSession, conn: Connection) -> Result<Value> {
-    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
-    ensure!(
-        busy == 0,
-        "catalog_locked: WAL checkpoint blocked by another reader (busy={busy})"
-    );
-    let journal: String = conn.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
-    ensure!(
-        journal.eq_ignore_ascii_case("delete"),
-        "catalog_corrupt: expected journal_mode=DELETE before publish, got {journal}"
-    );
-    let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-    ensure!(
-        integrity == "ok",
-        "catalog_corrupt: integrity_check failed before publish: {integrity}"
-    );
+pub fn publish_staged_write(
+    session: StagedWriteSession,
+    conn: Connection,
+    run_id: &str,
+    alias: &str,
+) -> Result<Value> {
+    let preflight = (|| -> Result<()> {
+        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        ensure!(
+            busy == 0,
+            "catalog_locked: WAL checkpoint blocked by another reader (busy={busy})"
+        );
+        let journal: String = conn.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
+        ensure!(
+            journal.eq_ignore_ascii_case("delete"),
+            "catalog_corrupt: expected journal_mode=DELETE before publish, got {journal}"
+        );
+        let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        ensure!(
+            integrity == "ok",
+            "catalog_corrupt: integrity_check failed before publish: {integrity}"
+        );
+        Ok(())
+    })();
+    if let Err(e) = preflight {
+        let _ = conn.execute(
+            "INSERT INTO runtime_logs(run_id,at,level,stage,source,path,asset_id,message,detail)
+             VALUES(?,?,'error','staged_publish_failed',?,NULL,NULL,'staged publish preflight failed',?)",
+            params![run_id, now_iso(), alias, json!({"reason": e.to_string()}).to_string()],
+        );
+        return Err(e);
+    }
     drop(conn);
 
     let local_db = session.work_dir.join(DB_FILE);
@@ -502,7 +539,7 @@ pub fn resolve_logs_db_dir(
         manifest_path.exists() || lock_path.exists() || explicit_storage == StorageMode::Staged;
     let active_lock = is_staged && lock_path.exists();
     if live && is_staged {
-        let work_dir = resolve_work_dir(home, explicit_work_dir, None)?;
+        let work_dir = resolve_work_dir_inner(home, explicit_work_dir, None, false)?;
         let work_db = work_dir.join(DB_FILE);
         ensure!(
             !is_symlink_path(&work_db),
@@ -518,6 +555,11 @@ pub fn resolve_logs_db_dir(
             work_db.display()
         );
     }
+    ensure!(
+        !active_lock,
+        "catalog_locked: shared catalog write in progress at {}",
+        lock_path.display()
+    );
     let dir = resolve_read_db_dir(home_raw, home, explicit_storage, explicit_work_dir)?;
     let source_db = if is_staged {
         "staged_published_cache"

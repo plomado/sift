@@ -738,16 +738,6 @@ pub fn index(
         !paths.is_empty() || filtered_out > 0,
         "empty or unavailable source, previous state preserved"
     );
-    let any_visual = paths.iter().any(|(p, kind, _)| {
-        let (app, _) = plan.resolve_for(kind, file_subtype(p, kind));
-        app.contains("visual_embed")
-    });
-    if any_visual {
-        ensure!(
-            std::env::var_os("SIFT_MODELS").is_some(),
-            "capability_unavailable: set SIFT_MODELS"
-        );
-    }
 
     let mut warnings: Vec<&'static str> = Vec::new();
     let mut _local_lock = None;
@@ -1005,15 +995,36 @@ pub fn index(
         } else {
             BTreeSet::new()
         };
+        let same_path_prev = prev
+            .as_ref()
+            .and_then(|(_, _, h)| h.as_deref())
+            .is_some_and(|h| h == hash);
+        let preserved_prev_err = if existing_asset.is_none() && req_applicable.is_empty() {
+            prev.as_ref().and_then(|(_, e, _)| e.clone())
+        } else {
+            None
+        };
+        let incompatible_existing = existing_asset.is_some()
+            && existing_populated
+                .iter()
+                .any(|a| !is_applicable(a, kind, subtype));
         let needs_extract = !req_applicable.is_empty()
+            && !incompatible_existing
             && (existing_asset.is_none() || !req_applicable.is_subset(&existing_settled));
 
         let mut reason = None;
         let mut data = None;
         let mut eff_attrs = existing_populated.clone();
         if !needs_extract {
-            if existing_asset.is_none() {
+            if let Some(err) = &preserved_prev_err {
+                if errors.len() < 100 {
+                    errors.push(json!({"path":rel,"reason":err,"cached":true}));
+                }
+                inc(&mut counts, "failed");
+            } else if existing_asset.is_none() {
                 inc(&mut counts, "indexed");
+            } else if same_path_prev {
+                inc(&mut counts, "unchanged");
             } else {
                 inc(&mut counts, "duplicate");
             }
@@ -1021,10 +1032,17 @@ pub fn index(
             for a in &req_applicable {
                 eff_attrs.insert(a.clone());
             }
-            eff_attrs.retain(|a| is_applicable(a, kind, subtype));
-            let use_ocr = eff_attrs.contains("ocr");
-            let use_embed = eff_attrs.contains("visual_embed");
-            let use_native = eff_attrs.contains("native_text");
+            let use_ocr = eff_attrs.contains("ocr") && is_applicable("ocr", kind, subtype);
+            let use_embed =
+                eff_attrs.contains("visual_embed") && is_applicable("visual_embed", kind, subtype);
+            let use_native =
+                eff_attrs.contains("native_text") && is_applicable("native_text", kind, subtype);
+            if use_embed {
+                ensure!(
+                    std::env::var_os("SIFT_MODELS").is_some(),
+                    "capability_unavailable: set SIFT_MODELS"
+                );
+            }
             if let Some(w) = &mut worker {
                 if (use_ocr && !probed_ocr) || (use_embed && !probed_embed) {
                     w.call(json!({"probe":true,"embed":use_embed,"ocr":use_ocr}))?;
@@ -1132,11 +1150,18 @@ pub fn index(
         } else {
             tx.execute(
                 "INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?,1)",
-                params![alias, rel, signature, hash, reason, generation],
+                params![
+                    alias,
+                    rel,
+                    signature,
+                    hash,
+                    reason.as_deref().or(preserved_prev_err.as_deref()),
+                    generation
+                ],
             )?;
         }
         record_observation(&tx, &hash, &alias, rel, generation, &now)?;
-        if let Some(err) = reason.as_deref() {
+        if let Some(err) = reason.as_deref().or(preserved_prev_err.as_deref()) {
             log_event(
                 &tx,
                 &run_id,
@@ -1145,7 +1170,11 @@ pub fn index(
                 Some(&alias),
                 Some(rel),
                 Some(&hash),
-                "file processing failed",
+                if preserved_prev_err.is_some() {
+                    "prior extraction error preserved (no extraction attempted)"
+                } else {
+                    "file processing failed"
+                },
                 Some(json!({
                     "reason": err,
                     "enrichment_failure": is_enrichment_failure,
@@ -1155,21 +1184,35 @@ pub fn index(
                 })),
             )?;
         } else if !needs_extract && existing_asset.is_some() {
+            let is_sha_only_asset = existing_asset.as_deref() == Some("sha-only");
+            let na_vec: Vec<&String> = req_na.iter().collect();
+            let (stage, msg) = if same_path_prev {
+                ("file_updated", "existing asset re-checked or updated")
+            } else {
+                ("file_duplicate", "duplicate content observed")
+            };
+            let mut detail = json!({
+                "bytes": sz,
+                "media": kind,
+                "subtype": subtype,
+                "sha_only": is_sha_only_asset
+            });
+            if !na_vec.is_empty() {
+                detail["not_applicable_attributes"] = json!(na_vec);
+            }
+            if incompatible_existing {
+                detail["preserved_incompatible_attributes"] = json!(true);
+            }
             log_event(
                 &tx,
                 &run_id,
                 "info",
-                "file_duplicate",
+                stage,
                 Some(&alias),
                 Some(rel),
                 Some(&hash),
-                "duplicate content observed",
-                Some(json!({
-                    "bytes": sz,
-                    "media": kind,
-                    "subtype": subtype,
-                    "sha_only": true
-                })),
+                msg,
+                Some(detail),
             )?;
         } else {
             let app_vec: Vec<&String> = req_applicable.iter().collect();
@@ -1228,15 +1271,23 @@ pub fn index(
             params![counts.to_string(), alias],
         )?;
     }
+    let (end_stage, end_msg) = if staged_session.is_some() {
+        (
+            "staged_ready",
+            "local index finished; publishing staged snapshot",
+        )
+    } else {
+        ("complete", "index run completed")
+    };
     log_event(
         &tx,
         &run_id,
         "info",
-        "complete",
+        end_stage,
         Some(&alias),
         None,
         None,
-        "index run completed",
+        end_msg,
         Some(json!({
             "counts": counts,
             "elapsed_ms": elapsed_ms,
@@ -1255,7 +1306,7 @@ pub fn index(
         "policy": policy
     });
     if let Some(sess) = staged_session {
-        let manifest = storage::publish_staged_write(sess, c)?;
+        let manifest = storage::publish_staged_write(sess, c, &run_id, &alias)?;
         out["storage"] = json!("staged");
         out["manifest"] = manifest;
         out["warnings"] = json!(warnings);

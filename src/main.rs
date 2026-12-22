@@ -729,7 +729,7 @@ fn run() -> Result<(Option<String>, Value, i32)> {
             live,
         )?;
         let c = open(&logs_dir, false)?;
-        let _ = c.execute_batch("BEGIN");
+        c.execute_batch("BEGIN")?;
         let v = query::logs(
             &c,
             run_id.as_deref(),
