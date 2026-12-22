@@ -102,7 +102,7 @@ def assess(db, root, manifest):
     totals = {}
     found = set()
     timestamps = set()
-    with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as c:
+    with sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True) as c:
         if c.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
             raise RuntimeError("integrity")
         for name, kinds, ev, loc in c.execute(

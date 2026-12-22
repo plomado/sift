@@ -12,10 +12,23 @@ from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen.canvas import Canvas
 
 
+def load_font(size):
+    for name in (
+        "DejaVuSans.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+    ):
+        try:
+            return ImageFont.truetype(name, size)
+        except OSError:
+            continue
+    return ImageFont.load_default(size=size)
+
+
 def card(lines):
     im = Image.new("RGB", (1000, 650), "white")
     d = ImageDraw.Draw(im)
-    font = ImageFont.truetype("DejaVuSans.ttf", 40)
+    font = load_font(40)
     for j, line in enumerate(lines):
         d.text((35, 35 + 65 * j), line, "black", font)
     return im
