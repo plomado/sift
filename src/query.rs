@@ -176,7 +176,75 @@ fn validate(q: &Search) -> Result<()> {
     Ok(())
 }
 
+struct SearchOutcome {
+    info: Value,
+    warnings: Vec<&'static str>,
+    total: usize,
+    cursor: Option<String>,
+    hits: Vec<Value>,
+}
+
 pub fn search(c: &Connection, q: &Search, worker: &mut Option<Worker>) -> Result<Value> {
+    let out = search_inner(c, q, worker)?;
+    Ok(json!({
+        "coverage": out.info["coverage"],
+        "snapshot": out.info["snapshot"],
+        "warnings": out.warnings,
+        "next_cursor": out.cursor,
+        "hits": out.hits
+    }))
+}
+
+pub fn search_compact(
+    c: &Connection,
+    q: &Search,
+    fields_spec: &str,
+    worker: &mut Option<Worker>,
+) -> Result<Value> {
+    let (v, _) = search_compact_with_ids(c, q, fields_spec, worker)?;
+    Ok(v)
+}
+
+pub fn search_compact_with_ids(
+    c: &Connection,
+    q: &Search,
+    fields_spec: &str,
+    worker: &mut Option<Worker>,
+) -> Result<(Value, Vec<String>)> {
+    let fields = parse_fields(fields_spec)?;
+    let out = search_inner(c, q, worker)?;
+    let vec_map = vector_presence(c, &out.hits)?;
+    let ids: Vec<String> = out
+        .hits
+        .iter()
+        .filter_map(|h| h["hit_id"].as_str().map(str::to_string))
+        .collect();
+    let results: Vec<Value> = out
+        .hits
+        .iter()
+        .map(|h| {
+            let has_vec = h["hit_id"]
+                .as_str()
+                .and_then(|id| vec_map.get(id).copied())
+                .unwrap_or(false);
+            Value::Array(project_hit(h, &fields, has_vec))
+        })
+        .collect();
+    Ok((
+        json!({
+            "coverage": out.info["coverage"],
+            "snapshot": out.info["snapshot"],
+            "warnings": out.warnings,
+            "total": out.total,
+            "fields": fields,
+            "results": results,
+            "next_cursor": out.cursor
+        }),
+        ids,
+    ))
+}
+
+fn search_inner(c: &Connection, q: &Search, worker: &mut Option<Worker>) -> Result<SearchOutcome> {
     validate(q)?;
     let info = status(c)?;
     let mut warnings = vec![];
@@ -217,13 +285,331 @@ pub fn search(c: &Connection, q: &Search, worker: &mut Option<Worker>) -> Result
         0
     };
     let mut hits = select(c, q, &vector, None, None)?;
+    let total = hits.len();
     let limit = q.limit.unwrap_or(25);
-    ensure!(offset <= hits.len(), "invalid offset");
-    let end = hits.len().min(offset + limit);
-    let cursor = (end < hits.len()).then(|| format!("{key}.{end}"));
-    Ok(
-        json!({"coverage":info["coverage"],"snapshot":info["snapshot"],"warnings":warnings,"next_cursor":cursor,"hits":hits.drain(offset..end).collect::<Vec<_>>()}),
-    )
+    ensure!(offset <= total, "invalid offset");
+    let end = total.min(offset + limit);
+    let cursor = (end < total).then(|| format!("{key}.{end}"));
+    Ok(SearchOutcome {
+        info,
+        warnings,
+        total,
+        cursor,
+        hits: hits.drain(offset..end).collect(),
+    })
+}
+
+const VALID_FIELDS: &[&str] = &[
+    "id",
+    "hit_id",
+    "asset_id",
+    "media",
+    "date",
+    "captured_at",
+    "score",
+    "score_type",
+    "kinds",
+    "path",
+    "alias",
+    "source",
+    "at_ms",
+    "page",
+    "excerpt",
+    "total_candidate",
+    "gps",
+    "has_vector",
+    "locator",
+];
+
+pub fn parse_fields(spec: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for raw in spec.split(',') {
+        let name = raw.trim();
+        ensure!(!name.is_empty(), "invalid field: empty field name");
+        ensure!(
+            VALID_FIELDS.contains(&name),
+            "invalid field: {name} (allowed: {})",
+            VALID_FIELDS.join(",")
+        );
+        out.push(name.to_string());
+    }
+    ensure!(!out.is_empty(), "invalid field: empty field list");
+    Ok(out)
+}
+
+fn vector_presence(
+    c: &Connection,
+    hits: &[Value],
+) -> Result<std::collections::HashMap<String, bool>> {
+    let mut map = std::collections::HashMap::new();
+    let mut st = c.prepare("SELECT vector IS NOT NULL FROM segments WHERE hit=?1")?;
+    for h in hits {
+        if let Some(id) = h["hit_id"].as_str() {
+            let present: bool = st
+                .query_row([id], |r| r.get::<_, i64>(0))
+                .optional()?
+                .map(|v| v == 1)
+                .unwrap_or(false);
+            map.insert(id.to_string(), present);
+        }
+    }
+    Ok(map)
+}
+
+fn project_hit(hit: &Value, fields: &[String], has_vec: bool) -> Vec<Value> {
+    let ev = hit["evidence"].as_array();
+    let first_src = hit["sources"].as_array().and_then(|a| {
+        a.iter()
+            .find(|s| s["available"].as_bool() == Some(true))
+            .or_else(|| a.first())
+    });
+    let visual_ev = ev.and_then(|a| a.iter().find(|e| e["field"] == "visual"));
+    let gps_ev = ev.and_then(|a| a.iter().find(|e| e["field"] == "gps"));
+    let text_ev = ev.and_then(|a| a.iter().find(|e| e["field"] == "text"));
+    let total_ev = ev.and_then(|a| a.iter().find(|e| e["field"] == "total_candidate"));
+    fields
+        .iter()
+        .map(|f| match f.as_str() {
+            "id" | "hit_id" => hit["hit_id"].clone(),
+            "asset_id" => hit["asset_id"].clone(),
+            "media" => hit["media"].clone(),
+            "date" => hit["captured_at"]
+                .as_str()
+                .map(|s| Value::String(s.chars().take(10).collect()))
+                .unwrap_or(Value::Null),
+            "captured_at" => hit["captured_at"].clone(),
+            "score" => visual_ev
+                .and_then(|e| e.get("score"))
+                .or_else(|| gps_ev.and_then(|e| e.get("score")))
+                .cloned()
+                .unwrap_or(Value::Null),
+            "score_type" => visual_ev
+                .and_then(|e| e.get("score_type"))
+                .or_else(|| gps_ev.and_then(|e| e.get("score_type")))
+                .cloned()
+                .unwrap_or(Value::Null),
+            "kinds" => hit["kinds"].clone(),
+            "path" => first_src
+                .and_then(|s| s.get("path"))
+                .cloned()
+                .unwrap_or(Value::Null),
+            "alias" | "source" => first_src
+                .and_then(|s| s.get("alias"))
+                .cloned()
+                .unwrap_or(Value::Null),
+            "at_ms" => hit["locator"].get("at_ms").cloned().unwrap_or(Value::Null),
+            "page" => hit["locator"].get("page").cloned().unwrap_or(Value::Null),
+            "excerpt" => text_ev
+                .and_then(|e| e.get("excerpt"))
+                .cloned()
+                .unwrap_or(Value::Null),
+            "total_candidate" => total_ev
+                .and_then(|e| e.get("value"))
+                .cloned()
+                .unwrap_or(Value::Null),
+            "gps" => gps_ev
+                .and_then(|e| e.get("value"))
+                .cloned()
+                .unwrap_or(Value::Null),
+            "has_vector" => Value::Bool(has_vec),
+            "locator" => hit["locator"].clone(),
+            _ => Value::Null,
+        })
+        .collect()
+}
+
+pub fn all_source_roots(c: &Connection) -> Result<Vec<PathBuf>> {
+    let mut st = c.prepare("SELECT root FROM sources ORDER BY alias")?;
+    let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let p = PathBuf::from(row?);
+        if p.exists() {
+            out.push(p.canonicalize().unwrap_or(p));
+        } else {
+            out.push(p);
+        }
+    }
+    Ok(out)
+}
+
+fn source_root_map(c: &Connection) -> Result<std::collections::HashMap<String, String>> {
+    let mut st = c.prepare("SELECT alias, root FROM sources")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut map = std::collections::HashMap::new();
+    for row in rows {
+        let (a, r) = row?;
+        map.insert(a, r);
+    }
+    Ok(map)
+}
+
+pub fn inspect_full(c: &Connection, id: &str) -> Result<Value> {
+    let mut v = inspect(c, id, None)?;
+    let roots = source_root_map(c)?;
+    let mut resolved = Vec::new();
+    if let Some(srcs) = v["hit"]["sources"].as_array() {
+        for s in srcs {
+            if let (Some(alias), Some(rel)) = (s["alias"].as_str(), s["path"].as_str()) {
+                if let Some(root) = roots.get(alias) {
+                    let abs = Path::new(root).join(rel);
+                    resolved.push(json!({
+                        "alias": alias,
+                        "path": rel,
+                        "absolute_path": abs,
+                        "available": s["available"].as_bool().unwrap_or(false)
+                    }));
+                }
+            }
+        }
+    }
+    let has_vector: bool = c
+        .query_row(
+            "SELECT vector IS NOT NULL FROM segments WHERE hit=?1",
+            [id],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .map(|x| x == 1)
+        .unwrap_or(false);
+    v["resolved_paths"] = Value::Array(resolved);
+    v["has_vector"] = Value::Bool(has_vector);
+    Ok(v)
+}
+
+pub fn similar(
+    c: &Connection,
+    id: &str,
+    limit: usize,
+    media: Option<&str>,
+    fields_spec: Option<&str>,
+) -> Result<Value> {
+    ensure!((1..=100).contains(&limit), "invalid range");
+    ensure!(
+        matches!(media, None | Some("photo" | "video" | "document")),
+        "invalid media"
+    );
+    let fields = match fields_spec {
+        Some(spec) => Some(parse_fields(spec)?),
+        None => None,
+    };
+    let anchor_vec_opt: Option<Option<Vec<u8>>> = c
+        .query_row("SELECT vector FROM segments WHERE hit=?1", [id], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let anchor_bytes = anchor_vec_opt
+        .context("not_found")?
+        .context("capability_unavailable: no_vector")?;
+    ensure!(
+        anchor_bytes.len() >= 4 && anchor_bytes.len() % 4 == 0,
+        "invalid vector"
+    );
+    let vec: Vec<f32> = anchor_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    let q = Search {
+        media: media.map(str::to_string),
+        limit: Some(limit),
+        ..Search::default()
+    };
+    let mut hits = select(c, &q, &vec, None, None)?;
+    hits.retain(|h| h["hit_id"] != id);
+    let total = hits.len();
+    hits.truncate(limit);
+    let info = status(c)?;
+    if let Some(f) = fields {
+        let vec_map = vector_presence(c, &hits)?;
+        let results: Vec<Value> = hits
+            .iter()
+            .map(|h| {
+                let has_vec = h["hit_id"]
+                    .as_str()
+                    .and_then(|hid| vec_map.get(hid).copied())
+                    .unwrap_or(false);
+                Value::Array(project_hit(h, &f, has_vec))
+            })
+            .collect();
+        Ok(json!({
+            "coverage": info["coverage"],
+            "snapshot": info["snapshot"],
+            "anchor": id,
+            "total": total,
+            "fields": f,
+            "results": results
+        }))
+    } else {
+        Ok(json!({
+            "coverage": info["coverage"],
+            "snapshot": info["snapshot"],
+            "anchor": id,
+            "total": total,
+            "hits": hits
+        }))
+    }
+}
+
+pub fn resolve_contact_sheet_items(c: &Connection, ids: &[String]) -> Result<Vec<Value>> {
+    ensure!(!ids.is_empty(), "invalid: supply at least one hit_id");
+    ensure!(ids.len() <= 36, "invalid: contact-sheet max 36 ids");
+    let roots = source_root_map(c)?;
+    let mut out = Vec::with_capacity(ids.len());
+    for (idx, raw_id) in ids.iter().enumerate() {
+        let id = raw_id.trim();
+        ensure!(!id.is_empty() && !id.contains('\0'), "invalid hit_id");
+        let base = select(c, &Search::default(), &[], Some(id), None)?
+            .pop()
+            .context("not_found")?;
+        let media = base["media"].as_str().unwrap_or("document");
+        let loc = &base["locator"];
+        let src = base["sources"]
+            .as_array()
+            .and_then(|a| {
+                a.iter()
+                    .find(|s| s["available"].as_bool() == Some(true))
+                    .or_else(|| a.first())
+            })
+            .context("not_found")?;
+        let alias = src["alias"].as_str().unwrap_or("");
+        let rel = src["path"].as_str().unwrap_or("");
+        let root = roots.get(alias).context("not_found")?;
+        let abs = Path::new(root).join(rel);
+        let base_name = Path::new(rel)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(rel);
+        let suffix = if let Some(ms) = loc["at_ms"].as_i64() {
+            let secs = ms / 1000;
+            format!(" @{}:{:02}", secs / 60, secs % 60)
+        } else if let Some(page) = loc["page"].as_i64() {
+            format!(" p.{page}")
+        } else {
+            String::new()
+        };
+        let label = format!("#{} {}{}", idx + 1, base_name, suffix);
+        let excerpt = base["evidence"]
+            .as_array()
+            .and_then(|a| a.iter().find(|e| e["field"] == "text"))
+            .and_then(|e| e["excerpt"].as_str())
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect::<String>();
+        out.push(json!({
+            "index": idx + 1,
+            "hit_id": id,
+            "media": media,
+            "path": abs,
+            "available": src["available"].as_bool().unwrap_or(false),
+            "locator": loc,
+            "label": label,
+            "excerpt": excerpt
+        }));
+    }
+    Ok(out)
 }
 
 pub fn inspect(c: &Connection, id: &str, seconds: Option<u32>) -> Result<Value> {

@@ -1,0 +1,89 @@
+{
+  "schema_version": "1",
+  "shape": {
+    "ok": "false",
+    "code": "STRING_CODE",
+    "error": "human-readable message",
+    "recoverable": "boolean",
+    "suggested_command": "string or null"
+  },
+  "codes": [
+    {
+      "code": "MODEL_MISSING",
+      "exit_code": 3,
+      "recoverable": true,
+      "match": "visual index or model missing | model_missing_or_invalid",
+      "suggested_command": "SIFT_MODELS=/path/to/models sift index --root <DIR> --embed"
+    },
+    {
+      "code": "WORKER_UNAVAILABLE",
+      "exit_code": 3,
+      "recoverable": true,
+      "match": "Python worker | extraction worker exited | missing_tesseract | missing_english",
+      "suggested_command": "sift doctor"
+    },
+    {
+      "code": "NO_VECTOR",
+      "exit_code": 3,
+      "recoverable": true,
+      "match": "no_vector",
+      "suggested_command": "sift index --root <DIR> --embed"
+    },
+    {
+      "code": "NO_TIMESTAMP",
+      "exit_code": 3,
+      "recoverable": false,
+      "match": "no timestamp",
+      "suggested_command": null
+    },
+    {
+      "code": "CAPABILITY_UNAVAILABLE",
+      "exit_code": 3,
+      "recoverable": true,
+      "match": "capability_unavailable",
+      "suggested_command": "sift capabilities"
+    },
+    {
+      "code": "INVALID_ARGS",
+      "exit_code": 2,
+      "recoverable": true,
+      "match": "invalid",
+      "suggested_command": "sift schema"
+    },
+    {
+      "code": "BOUNDARY_VIOLATION",
+      "exit_code": 1,
+      "recoverable": true,
+      "match": "overlapping source, state or checkout | refusing Photos library | avoid '..' in state paths",
+      "suggested_command": "sift guide"
+    },
+    {
+      "code": "CATALOG_MISSING",
+      "exit_code": 1,
+      "recoverable": true,
+      "match": "catalog unavailable",
+      "suggested_command": "sift index --home <STATE_DIR> --root <SOURCE_DIR>"
+    },
+    {
+      "code": "STALE_CURSOR",
+      "exit_code": 1,
+      "recoverable": true,
+      "match": "stale_cursor",
+      "suggested_command": "sift search <same filters without --cursor>"
+    },
+    {
+      "code": "NOT_FOUND",
+      "exit_code": 1,
+      "recoverable": true,
+      "match": "not_found",
+      "suggested_command": "sift search --limit 5 --fields id,media,path"
+    },
+    {
+      "code": "INTERNAL_ERROR",
+      "exit_code": 1,
+      "recoverable": false,
+      "match": "*",
+      "suggested_command": "sift doctor"
+    }
+  ]
+}

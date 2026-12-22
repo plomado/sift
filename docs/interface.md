@@ -21,6 +21,25 @@ For implemented behavior, see [0.1 setup](setup.md) and [known gaps](verificatio
 
 Global `--home` and `--profile` choose state explicitly. Machine output uses UTF-8 JSON on stdout and diagnostics on stderr. No ANSI in JSON. Empty success is exit 0, invalid input 2, unavailable dependency 3, partial indexing 4, permissions 5, unexpected failure 1. Preserve completed work on interrupt and exit 130.
 
+## Agent-native CLI (implemented)
+
+Machine-readable contracts live in [cli.json](../contracts/cli.json) and [errors.json](../contracts/errors.json); agent operating guidance lives in [SKILL.md](../skills/sift/SKILL.md).
+
+| Invocation | Contract |
+| --- | --- |
+| `sift guide [--json]` | Compact (<1,000 token) operating manual (plain text by default; works without a catalog). |
+| `sift capabilities` | Report worker/OCR/visual availability, media types, kinds, commands, and limits (no catalog needed). |
+| `sift schema` | Emit embedded `contracts/cli.json` and `contracts/errors.json`. |
+| `sift examples` | Return copy-paste workflows and JSONL batch examples. |
+| `sift stats` | Summarize counts by media/kind, vectors, OCR, date range, GPS, and duplicate groups. |
+| `sift search [filters] --fields CSV [--contact-sheet OUT.png]` | Compact column-aligned rows (`total`, `fields`, `results`) and optional numbered sheet (up to 36 hits). Omitting `--fields` preserves the full `hits` schema. |
+| `sift inspect <hit_id>` | Return full evidence, `resolved_paths`, and `has_vector`. |
+| `sift similar <hit_id> [--limit N] [--media M] [--fields CSV]` | Rank visual neighbors from stored CLIP vectors with zero Python worker startup. |
+| `sift contact-sheet --ids ID1,... --out OUT.png [--cols 6] [--thumb 240]` | Render 1–36 numbered thumbnails into one atomic PNG outside source roots and checkout. |
+| `sift batch --input <PATH|->` | Run up to 500 JSONL requests against one warm catalog snapshot and Python worker with per-line error isolation. |
+
+Errors write self-correcting JSON (`ok`, `code`, `error`, `recoverable`, `suggested_command`) to stderr with exit codes `1` (runtime/catalog/not_found/boundary), `2` (invalid input), and `3` (capability unavailable).
+
 ## Search correspondence
 
 Each CLI option maps to the same snake_case key in the search request. The `--near LAT,LON,KM` convenience syntax maps to `near` with `lat`, `lon` and `km`. Dates use ISO calendar dates and a half-open interval. With `--year` use capture-local time and exclude unknown years. `--text` is a literal phrase. `--visual` ranks image and frame content. `--kind` selects a supported document label. `--theme` selects an inferred or confirmed event. `--source` restricts occurrence visibility. `--limit` defaults to 25, maximum 100. `--cursor` continues a snapshot. No filters lists the most recent captures with bounded pagination.

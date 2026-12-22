@@ -357,9 +357,161 @@ def extract(path, media, ocr, embed, stride):
     return dict(captured=captured, gps=gps, parts=parts)
 
 
+def load_font(size):
+    from PIL import ImageFont
+
+    for name in (
+        "DejaVuSans.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+    ):
+        try:
+            return ImageFont.truetype(name, size)
+        except OSError:
+            continue
+    return ImageFont.load_default(size=size)
+
+
+def render_tile(item, thumb):
+    from PIL import ImageDraw
+
+    media = item.get("media", "document")
+    path = Path(item.get("path", ""))
+    loc = item.get("locator") or {}
+    excerpt = item.get("excerpt") or ""
+    im = None
+    if item.get("available") and path.is_file():
+        if media == "photo":
+            with Image.open(path) as raw:
+                raw.load()
+                im = ImageOps.fit(
+                    ImageOps.exif_transpose(raw).convert("RGB"),
+                    (thumb, thumb),
+                    method=Image.Resampling.BICUBIC,
+                )
+        elif media == "video":
+            import av
+
+            at_ms = int(loc.get("at_ms") or 0)
+            with (
+                open(path, "rb") as src,
+                av.open(
+                    src, format="mov", options={"protocol_whitelist": "pipe"}
+                ) as movie,
+            ):
+                stream = movie.streams.video[0]
+                if at_ms > 0:
+                    try:
+                        target = int(at_ms / 1000 / float(stream.time_base))
+                        movie.seek(target, stream=stream, backward=True)
+                    except Exception:  # noqa: BLE001 - fall back to sequential decode from frame 0
+                        pass
+                chosen = None
+                for f in movie.decode(stream):
+                    chosen = f
+                    if f.pts is None or at_ms <= 0:
+                        break
+                    cur_ms = round(float(f.pts * f.time_base) * 1000)
+                    if cur_ms >= at_ms:
+                        break
+                if chosen is not None:
+                    frame_im = chosen.to_image()
+                    rotation = getattr(chosen, "rotation", 0)
+                    if rotation:
+                        frame_im = frame_im.rotate(rotation, expand=True)
+                    im = ImageOps.fit(
+                        frame_im.convert("RGB"),
+                        (thumb, thumb),
+                        method=Image.Resampling.BICUBIC,
+                    )
+        elif path.suffix.lower() == ".pdf":
+            import pypdfium2 as pdf
+
+            page_idx = max(0, int(loc.get("page") or 1) - 1)
+            with pdf.PdfDocument(str(path)) as doc:
+                if page_idx < len(doc):
+                    page = doc[page_idx]
+                    scale = min(1.5, max(0.5, thumb / max(page.get_size())))
+                    rendered = page.render(scale=scale).to_pil().convert("RGB")
+                    page.close()
+                    im = ImageOps.fit(
+                        rendered, (thumb, thumb), method=Image.Resampling.BICUBIC
+                    )
+    missing = im is None
+    if im is None:
+        im = Image.new("RGB", (thumb, thumb), (242, 242, 245))
+        draw = ImageDraw.Draw(im)
+        font = load_font(max(11, thumb // 18))
+        msg = excerpt if excerpt else ("missing file" if not path.is_file() else media)
+        line_chars = max(12, thumb // 9)
+        lines = [msg[i : i + line_chars] for i in range(0, min(len(msg), line_chars * 5), line_chars)]
+        y = max(28, thumb // 4)
+        for ln in lines:
+            draw.text((8, y), ln, fill=(40, 40, 50), font=font)
+            y += max(14, thumb // 14)
+    return im, missing
+
+
+def render_contact_sheet(spec):
+    import base64
+    from PIL import ImageDraw
+
+    items = spec.get("items") or []
+    if not items or len(items) > 36:
+        raise ValueError("invalid contact_sheet count")
+    cols = max(1, min(12, int(spec.get("cols", 6))))
+    thumb = max(64, min(512, int(spec.get("thumb", 240))))
+    pad = 8
+    bar = max(24, thumb // 8)
+    rows = (len(items) + cols - 1) // cols
+    actual_cols = min(cols, len(items))
+    width = pad + actual_cols * (thumb + pad)
+    height = pad + rows * (thumb + bar + pad)
+    sheet = Image.new("RGB", (width, height), (24, 24, 28))
+    draw = ImageDraw.Draw(sheet)
+    badge_font = load_font(max(12, thumb // 14))
+    label_font = load_font(max(10, thumb // 20))
+    missing = []
+    for idx, item in enumerate(items):
+        r = idx // cols
+        c = idx % cols
+        x = pad + c * (thumb + pad)
+        y = pad + r * (thumb + bar + pad)
+        try:
+            tile, is_missing = render_tile(item, thumb)
+        except Exception:  # noqa: BLE001 - show missing tile instead of failing sheet
+            tile, is_missing = Image.new("RGB", (thumb, thumb), (220, 210, 210)), True
+        if is_missing:
+            missing.append(item.get("hit_id", ""))
+        sheet.paste(tile, (x, y))
+        badge = f"#{item.get('index', idx + 1)}"
+        bw = max(28, len(badge) * max(8, thumb // 24) + 10)
+        bh = max(18, thumb // 10)
+        draw.rectangle([x + 4, y + 4, x + 4 + bw, y + 4 + bh], fill=(0, 0, 0))
+        draw.text((x + 8, y + 6), badge, fill=(255, 255, 255), font=badge_font)
+        label = str(item.get("label", badge))
+        max_chars = max(10, thumb // 7)
+        if len(label) > max_chars:
+            label = label[: max_chars - 1] + "…"
+        draw.text((x + 2, y + thumb + 4), label, fill=(235, 235, 240), font=label_font)
+    buf = io.BytesIO()
+    sheet.save(buf, format="PNG")
+    return dict(
+        png_b64=base64.b64encode(buf.getvalue()).decode("ascii"),
+        width=width,
+        height=height,
+        count=len(items),
+        cols=actual_cols,
+        rows=rows,
+        missing=missing,
+    )
+
+
 def dispatch(r):
     if "query" in r:
         return encode(r["query"])
+    if "contact_sheet" in r:
+        return render_contact_sheet(r["contact_sheet"])
     if r.get("probe"):
         from importlib import import_module
 

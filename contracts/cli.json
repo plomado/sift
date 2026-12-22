@@ -1,0 +1,215 @@
+{
+  "schema_version": "1",
+  "tool": "sift",
+  "version": "0.1.0",
+  "global_flags": [
+    {
+      "name": "--home",
+      "env": "SIFT_HOME",
+      "type": "path",
+      "description": "Private catalog directory, disjoint from source roots and checkout"
+    },
+    {
+      "name": "--json",
+      "type": "bool",
+      "description": "Force JSON output (default for all commands except guide)"
+    }
+  ],
+  "exit_codes": {
+    "0": "success",
+    "1": "runtime_or_catalog_error",
+    "2": "invalid_input",
+    "3": "capability_unavailable"
+  },
+  "commands": [
+    {
+      "name": "guide",
+      "needs_catalog": false,
+      "summary": "Print compact (<1,000 token) AI operating manual",
+      "args": [],
+      "output": "text by default, {\"guide\": string} with --json"
+    },
+    {
+      "name": "capabilities",
+      "needs_catalog": false,
+      "summary": "Report worker/OCR/visual availability, media types, limits, and commands",
+      "args": [],
+      "output": "json"
+    },
+    {
+      "name": "schema",
+      "needs_catalog": false,
+      "summary": "Return embedded machine-readable cli.json and errors.json contracts",
+      "args": [],
+      "output": "json"
+    },
+    {
+      "name": "examples",
+      "needs_catalog": false,
+      "summary": "Return working example invocations and batch JSONL requests",
+      "args": [],
+      "output": "json"
+    },
+    {
+      "name": "doctor",
+      "needs_catalog": false,
+      "summary": "Probe Python worker, Tesseract OCR, and ONNX visual models",
+      "args": [],
+      "output": "json"
+    },
+    {
+      "name": "index",
+      "needs_catalog": false,
+      "summary": "Index one explicit source directory read-only; reuse flags to resume",
+      "args": [
+        "--source <ALIAS>",
+        "--root <DIR> | <DIR>",
+        "--dry-run",
+        "--verify",
+        "--ocr",
+        "--embed",
+        "--stride-ms <100..3600000>"
+      ],
+      "output": "json"
+    },
+    {
+      "name": "status",
+      "needs_catalog": true,
+      "summary": "Report snapshot revision, source coverage, capabilities, and backlog",
+      "args": [],
+      "output": "json"
+    },
+    {
+      "name": "stats",
+      "needs_catalog": true,
+      "summary": "Summarize asset counts by media/kind, vectors, OCR, date range, GPS, duplicates",
+      "args": [],
+      "output": "json"
+    },
+    {
+      "name": "duplicates",
+      "needs_catalog": true,
+      "summary": "List identical active files grouped by SHA-256 asset_id",
+      "args": [],
+      "output": "json"
+    },
+    {
+      "name": "search",
+      "needs_catalog": true,
+      "summary": "Search catalog by text, visual prompt, theme, kind, media, source, date, GPS, or cursor",
+      "args": [
+        "--text <PHRASE>",
+        "--visual <PROMPT>",
+        "--theme <PROMPT>",
+        "--kind <receipt|legal|invoice|unknown>",
+        "--media <photo|video|document>",
+        "--source <ALIAS>",
+        "--year <1..9999>",
+        "--from <YYYY-MM-DD>",
+        "--until <YYYY-MM-DD>",
+        "--near <LAT,LON,KM>",
+        "--limit <1..100>",
+        "--cursor <TOKEN>",
+        "--fields <CSV>",
+        "--contact-sheet <OUT_PNG>"
+      ],
+      "compact_fields": [
+        "id",
+        "hit_id",
+        "asset_id",
+        "media",
+        "date",
+        "captured_at",
+        "score",
+        "score_type",
+        "kinds",
+        "path",
+        "alias",
+        "source",
+        "at_ms",
+        "page",
+        "excerpt",
+        "total_candidate",
+        "gps",
+        "has_vector",
+        "locator"
+      ],
+      "output": "json"
+    },
+    {
+      "name": "inspect",
+      "needs_catalog": true,
+      "summary": "Return full hit evidence, resolved file paths, and vector availability",
+      "args": ["<HIT_ID>"],
+      "output": "json"
+    },
+    {
+      "name": "why",
+      "needs_catalog": true,
+      "summary": "Return hit evidence provenance without resolving extra fields",
+      "args": ["<HIT_ID>"],
+      "output": "json"
+    },
+    {
+      "name": "nearby",
+      "needs_catalog": true,
+      "summary": "Return hits captured within N seconds of an anchor hit",
+      "args": ["<HIT_ID>", "--seconds <1..86400>"],
+      "output": "json"
+    },
+    {
+      "name": "similar",
+      "needs_catalog": true,
+      "summary": "Find visually similar hits using stored CLIP vectors (no worker startup)",
+      "args": ["<HIT_ID>", "--limit <1..100>", "--media <photo|video|document>", "--fields <CSV>"],
+      "output": "json"
+    },
+    {
+      "name": "contact-sheet",
+      "needs_catalog": true,
+      "summary": "Render up to 36 numbered thumbnails into a single PNG outside sources/checkout",
+      "args": [
+        "--ids <HIT_ID1,HIT_ID2,...>",
+        "--out <OUT_PNG>",
+        "--cols <1..12>",
+        "--thumb <64..512>"
+      ],
+      "output": "json"
+    },
+    {
+      "name": "batch",
+      "needs_catalog": true,
+      "summary": "Run up to 500 JSONL requests against one warm catalog snapshot and Python worker",
+      "args": ["--input <PATH|->"],
+      "supported_ops": [
+        "status",
+        "stats",
+        "duplicates",
+        "search",
+        "inspect",
+        "why",
+        "nearby",
+        "similar",
+        "capabilities",
+        "examples",
+        "schema"
+      ],
+      "output": "jsonl"
+    },
+    {
+      "name": "serve",
+      "needs_catalog": true,
+      "summary": "Start authenticated read-only localhost HTTP server (requires SIFT_TOKEN)",
+      "args": ["--port <PORT>"],
+      "output": "http"
+    }
+  ],
+  "limits": {
+    "max_search_limit": 100,
+    "max_contact_sheet_ids": 36,
+    "max_contact_sheet_cols": 12,
+    "min_contact_sheet_thumb": 64,
+    "max_contact_sheet_thumb": 512,
+    "max_batch_lines": 500
+  }
+}

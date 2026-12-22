@@ -11,10 +11,23 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
 };
+mod agent;
 mod http;
 mod ingest;
 mod query;
 use query::Search;
+
+#[derive(clap::Args)]
+struct SearchCli {
+    #[command(flatten)]
+    query: Search,
+    /// Return compact column-aligned results (comma-separated field names)
+    #[arg(long)]
+    fields: Option<String>,
+    /// Render up to 36 matched hits into one numbered contact-sheet PNG
+    #[arg(long)]
+    contact_sheet: Option<PathBuf>,
+}
 
 #[derive(Parser)]
 #[command(version, about = "Local search for photos, footage and documents")]
@@ -22,7 +35,7 @@ struct Cli {
     /// Private catalog directory, disjoint from source roots and checkout
     #[arg(long, global = true, env = "SIFT_HOME")]
     home: Option<PathBuf>,
-    /// Machine output (the default in this release)
+    /// Machine output (the default in this release; wraps guide when passed)
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -30,13 +43,27 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Print compact (<1,000 token) AI operating manual
+    Guide,
+    /// Report available capabilities, limits, and media types (no catalog needed)
+    Capabilities,
+    /// Return machine-readable cli.json and errors.json contracts
+    Schema,
+    /// Return copy-paste workflow examples and batch JSONL requests
+    Examples,
     /// Check offline worker dependencies without opening an archive
     Doctor,
     /// Index one explicit directory. Reuse the same flags to resume.
     Index(ingest::Index),
     Status,
+    /// Summarize catalog counts, media, kinds, vectors, date range, and GPS
+    Stats,
     Duplicates,
-    Search(Search),
+    Search(Box<SearchCli>),
+    /// Return full evidence, resolved file paths, and vector availability for one hit
+    Inspect {
+        hit_id: String,
+    },
     Why {
         hit_id: String,
     },
@@ -44,6 +71,32 @@ enum Action {
         hit_id: String,
         #[arg(long, default_value_t = 30)]
         seconds: u32,
+    },
+    /// Find visually similar hits from stored vectors without starting the worker
+    Similar {
+        hit_id: String,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        #[arg(long)]
+        media: Option<String>,
+        #[arg(long)]
+        fields: Option<String>,
+    },
+    /// Render up to 36 numbered thumbnails into a single PNG outside sources/checkout
+    ContactSheet {
+        #[arg(long)]
+        ids: String,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 6)]
+        cols: u32,
+        #[arg(long, default_value_t = 240)]
+        thumb: u32,
+    },
+    /// Execute up to 500 JSONL requests against one warm catalog and worker
+    Batch {
+        #[arg(long)]
+        input: String,
     },
     /// Read-only HTTP. Set SIFT_TOKEN to a long random value first.
     Serve {
@@ -164,21 +217,254 @@ fn open(home: &Path, write: bool) -> Result<Connection> {
 fn scalar(c: &Connection, sql: &str) -> Result<i64> {
     Ok(c.query_row(sql, [], |r| r.get(0))?)
 }
-fn run() -> Result<(Value, i32)> {
+fn decode_b64(s: &str) -> Result<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    ensure!(clean.len().is_multiple_of(4), "invalid base64 payload");
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for chunk in clean.chunks(4) {
+        let a = val(chunk[0]).context("invalid base64 payload")?;
+        let b = val(chunk[1]).context("invalid base64 payload")?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2]).context("invalid base64 payload")?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3]).context("invalid base64 payload")?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn write_atomic_private(out: &Path, bytes: &[u8]) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let parent = out.parent().context("invalid output path")?;
+    ensure!(parent.is_dir(), "invalid output directory does not exist");
+    let name = out
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("invalid output filename")?;
+    let mut attempt = 0u32;
+    let tmp = loop {
+        let candidate = parent.join(format!(".{name}.{}.{}.tmp", std::process::id(), attempt));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&candidate)
+        {
+            Ok(mut f) => {
+                f.write_all(bytes)?;
+                f.sync_all()?;
+                break candidate;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 32 => {
+                attempt += 1;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    if let Err(e) = fs::rename(&tmp, out) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+fn render_contact_sheet(
+    c: &Connection,
+    ids: &[String],
+    out_raw: &Path,
+    cols: u32,
+    thumb: u32,
+    worker: &mut Option<Worker>,
+) -> Result<Value> {
+    ensure!((1..=12).contains(&cols), "invalid cols (1..=12)");
+    ensure!((64..=512).contains(&thumb), "invalid thumb (64..=512)");
+    let out = canonical_new(out_raw)?;
+    checkout_guard(&out)?;
+    for root in query::all_source_roots(c)? {
+        separate(&root, &out)?;
+    }
+    ensure!(
+        !out.exists() || !out.symlink_metadata()?.is_symlink(),
+        "invalid: refusing symlink output"
+    );
+    let items = query::resolve_contact_sheet_items(c, ids)?;
+    if worker.is_none() {
+        *worker = Some(Worker::start()?);
+    }
+    let resp = worker.as_mut().unwrap().call(json!({
+        "contact_sheet": {
+            "items": items,
+            "cols": cols,
+            "thumb": thumb
+        }
+    }))?;
+    let payload = &resp["ok"];
+    let b64 = payload["png_b64"]
+        .as_str()
+        .context("capability_unavailable: contact sheet failed")?;
+    let png = decode_b64(b64)?;
+    write_atomic_private(&out, &png)?;
+    Ok(json!({
+        "path": out,
+        "count": payload["count"],
+        "width": payload["width"],
+        "height": payload["height"],
+        "cols": payload["cols"],
+        "rows": payload["rows"],
+        "missing": payload["missing"],
+        "bytes": png.len()
+    }))
+}
+
+fn run_batch(c: &Connection, input: &str, worker: &mut Option<Worker>) -> Result<Value> {
+    let reader: Box<dyn BufRead> = if input == "-" {
+        Box::new(BufReader::new(io::stdin()))
+    } else {
+        let p = Path::new(input);
+        ensure!(p.is_file(), "invalid batch input file");
+        Box::new(BufReader::new(fs::File::open(p)?))
+    };
+    let mut processed = 0usize;
+    let mut failed = 0usize;
+    for (line_no, line_res) in reader.lines().enumerate() {
+        if line_no >= 500 {
+            bail!("invalid: batch max 500 lines");
+        }
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        processed += 1;
+        let mut rid_out = Value::Null;
+        let outcome: Result<(Value, Value)> = (|| {
+            ensure!(trimmed.len() <= 16384, "invalid: batch line too large");
+            let mut req: Value = serde_json::from_str(trimmed).context("invalid JSONL request")?;
+            let rid = req.get("id").cloned().unwrap_or(Value::Null);
+            rid_out = rid.clone();
+            let op = req
+                .get("op")
+                .or_else(|| req.get("cmd"))
+                .and_then(|v| v.as_str())
+                .context("invalid: missing op")?
+                .to_string();
+            let obj = req.as_object_mut().context("invalid JSON object")?;
+            obj.remove("id");
+            obj.remove("op");
+            obj.remove("cmd");
+            let res = match op.as_str() {
+                "status" => query::status(c)?,
+                "stats" => agent::stats(c)?,
+                "duplicates" => query::duplicates(c)?,
+                "capabilities" => agent::capabilities(),
+                "schema" => agent::schema()?,
+                "examples" => agent::examples(),
+                "search" => {
+                    let fields = obj
+                        .remove("fields")
+                        .and_then(|v| v.as_str().map(str::to_string));
+                    let q: Search = serde_json::from_value(Value::Object(obj.clone()))
+                        .context("invalid search request")?;
+                    if let Some(f) = fields {
+                        query::search_compact(c, &q, &f, worker)?
+                    } else {
+                        query::search(c, &q, worker)?
+                    }
+                }
+                "inspect" => {
+                    let hid = obj
+                        .get("hit_id")
+                        .and_then(|v| v.as_str())
+                        .context("invalid: missing hit_id")?;
+                    query::inspect_full(c, hid)?
+                }
+                "why" => {
+                    let hid = obj
+                        .get("hit_id")
+                        .and_then(|v| v.as_str())
+                        .context("invalid: missing hit_id")?;
+                    query::inspect(c, hid, None)?
+                }
+                "nearby" => {
+                    let hid = obj
+                        .get("hit_id")
+                        .and_then(|v| v.as_str())
+                        .context("invalid: missing hit_id")?;
+                    let seconds = obj.get("seconds").and_then(|v| v.as_u64()).unwrap_or(30) as u32;
+                    query::inspect(c, hid, Some(seconds))?
+                }
+                "similar" => {
+                    let hid = obj
+                        .get("hit_id")
+                        .and_then(|v| v.as_str())
+                        .context("invalid: missing hit_id")?;
+                    let limit = obj.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+                    let media = obj.get("media").and_then(|v| v.as_str());
+                    let fields = obj.get("fields").and_then(|v| v.as_str());
+                    query::similar(c, hid, limit, media, fields)?
+                }
+                other => bail!("invalid batch op: {other}"),
+            };
+            Ok((rid, res))
+        })();
+        match outcome {
+            Ok((rid, result)) => {
+                println!("{}", json!({"id": rid, "ok": true, "result": result}));
+            }
+            Err(e) => {
+                failed += 1;
+                let (mut err, _) = agent::error_json(&e.to_string());
+                err["id"] = rid_out;
+                println!("{err}");
+            }
+        }
+    }
+    Ok(json!({"batch_complete": true, "processed": processed, "failed": failed}))
+}
+
+fn run() -> Result<(Option<String>, Value, i32)> {
     let cli = Cli::parse();
-    if matches!(cli.command, Action::Doctor) {
-        let mut w = Worker::start()?;
-        w.call(json!({"probe":true,"ocr":false,"embed":false}))?;
-        let ocr = w
-            .call(json!({"probe":true,"ocr":true,"embed":false}))
-            .is_ok();
-        let visual = std::env::var_os("SIFT_MODELS").is_some()
-            && w.call(json!({"probe":true,"ocr":false,"embed":true}))
+    match cli.command {
+        Action::Guide => {
+            if cli.json {
+                return Ok((None, json!({"guide": agent::GUIDE_TEXT}), 0));
+            }
+            return Ok((Some(agent::GUIDE_TEXT.to_string()), Value::Null, 0));
+        }
+        Action::Capabilities => return Ok((None, agent::capabilities(), 0)),
+        Action::Schema => return Ok((None, agent::schema()?, 0)),
+        Action::Examples => return Ok((None, agent::examples(), 0)),
+        Action::Doctor => {
+            let mut w = Worker::start()?;
+            w.call(json!({"probe":true,"ocr":false,"embed":false}))?;
+            let ocr = w
+                .call(json!({"probe":true,"ocr":true,"embed":false}))
                 .is_ok();
-        return Ok((
-            json!({"worker":true,"ocr":ocr,"visual":visual,"version":env!("CARGO_PKG_VERSION")}),
-            0,
-        ));
+            let visual = std::env::var_os("SIFT_MODELS").is_some()
+                && w.call(json!({"probe":true,"ocr":false,"embed":true}))
+                    .is_ok();
+            return Ok((
+                None,
+                json!({"worker":true,"ocr":ocr,"visual":visual,"version":env!("CARGO_PKG_VERSION")}),
+                0,
+            ));
+        }
+        _ => {}
     }
     let home = canonical_new(
         &cli.home
@@ -189,16 +475,65 @@ fn run() -> Result<(Value, i32)> {
     )?;
     checkout_guard(&home)?;
     if let Action::Index(opts) = cli.command {
-        return ingest::index(&home, opts);
+        let (v, code) = ingest::index(&home, opts)?;
+        return Ok((None, v, code));
     }
     let c = open(&home, false)?;
     c.execute_batch("BEGIN")?;
+    let mut worker: Option<Worker> = None;
     let value = match cli.command {
         Action::Status => query::status(&c)?,
+        Action::Stats => agent::stats(&c)?,
         Action::Duplicates => query::duplicates(&c)?,
-        Action::Search(q) => query::search(&c, &q, &mut None)?,
+        Action::Search(sc) => {
+            let (mut res, matched_ids) = if let Some(spec) = &sc.fields {
+                query::search_compact_with_ids(&c, &sc.query, spec, &mut worker)?
+            } else {
+                let v = query::search(&c, &sc.query, &mut worker)?;
+                let ids: Vec<String> = v["hits"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|h| h["hit_id"].as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (v, ids)
+            };
+            if let Some(sheet_out) = &sc.contact_sheet {
+                let ids: Vec<String> = matched_ids.into_iter().take(36).collect();
+                if ids.is_empty() {
+                    res["contact_sheet"] = json!({"count": 0, "path": null, "skipped": "no_hits"});
+                } else {
+                    res["contact_sheet"] =
+                        render_contact_sheet(&c, &ids, sheet_out, 6, 240, &mut worker)?;
+                }
+            }
+            res
+        }
+        Action::Inspect { hit_id } => query::inspect_full(&c, &hit_id)?,
         Action::Why { hit_id } => query::inspect(&c, &hit_id, None)?,
         Action::Nearby { hit_id, seconds } => query::inspect(&c, &hit_id, Some(seconds))?,
+        Action::Similar {
+            hit_id,
+            limit,
+            media,
+            fields,
+        } => query::similar(&c, &hit_id, limit, media.as_deref(), fields.as_deref())?,
+        Action::ContactSheet {
+            ids,
+            out,
+            cols,
+            thumb,
+        } => {
+            let list: Vec<String> = ids
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            render_contact_sheet(&c, &list, &out, cols, thumb, &mut worker)?
+        }
+        Action::Batch { input } => run_batch(&c, &input, &mut worker)?,
         Action::Serve { port } => {
             drop(c);
             http::serve(&home, port)?;
@@ -206,7 +541,7 @@ fn run() -> Result<(Value, i32)> {
         }
         _ => unreachable!(),
     };
-    Ok((value, 0))
+    Ok((None, value, 0))
 }
 fn main() {
     // Limit all new state, SQLite side files, and child-created files to this account.
@@ -214,20 +549,18 @@ fn main() {
         libc::umask(0o077);
     }
     let code = match run() {
-        Ok((value, code)) => {
+        Ok((Some(raw), _, code)) => {
+            print!("{raw}");
+            code
+        }
+        Ok((None, value, code)) => {
             println!("{value}");
             code
         }
         Err(e) => {
-            let msg = e.to_string();
-            eprintln!("{}", json!({"error":msg}));
-            if msg.starts_with("capability_unavailable") {
-                3
-            } else if msg.starts_with("invalid") {
-                2
-            } else {
-                1
-            }
+            let (body, code) = agent::error_json(&e.to_string());
+            eprintln!("{body}");
+            code
         }
     };
     std::process::exit(code)
