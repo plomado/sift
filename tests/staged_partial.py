@@ -716,6 +716,20 @@ def main():
         arb_dups = json.loads(run_sift(binary, ["--home", str(arb_home), "duplicates"], env=sha_env).stdout)
         assert len(arb_dups["groups"]) == 1
 
+        # Mixed --all-files run: extracts native_text from note.txt AND SHA-hashes archive.zip as media='other' in one pass.
+        mix_home = base / "arb_mix_home"
+        mix_home.mkdir(mode=0o700)
+        r_mix = run_sift(
+            binary,
+            ["--home", str(mix_home), "index", "--source", "mx", "--root", str(arb_src), "--attributes", "native_text", "--all-files"],
+            env=env,
+        )
+        assert r_mix.returncode == 0, r_mix.stderr
+        mix_res = json.loads(r_mix.stdout)
+        assert mix_res["include_all_files"] is True and mix_res["counts"]["other_files"] == 5, mix_res
+        mix_stats = json.loads(run_sift(binary, ["--home", str(mix_home), "stats"], env=env).stdout)
+        assert mix_stats["by_media"]["other"] == 4 and mix_stats["by_media"]["document"] == 1, mix_stats
+
         # Later media-only full scan must NOT prune media='other' files.
         r_mo = run_sift(
             binary,

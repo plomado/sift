@@ -53,7 +53,7 @@ BATCH (keeps SQLite + Python worker warm; max 500 lines, 16 KB/line)
   Line: {"id":"q1","op":"search","visual":"snow","fields":"id,date,score","limit":5}
 
 ERRORS & EXIT CODES
-  0 ok | 1 runtime/catalog/not_found/locked/corrupt | 2 invalid_input | 3 capability_unavailable
+  0 ok | 1 runtime/catalog/not_found/locked/corrupt | 2 invalid_input | 3 capability_unavailable | 4 partial/incomplete
   Stderr JSON includes: ok, code, error, recoverable, suggested_command.
 "#;
 

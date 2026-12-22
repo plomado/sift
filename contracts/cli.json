@@ -31,7 +31,8 @@
     "0": "success",
     "1": "runtime_or_catalog_error",
     "2": "invalid_input",
-    "3": "capability_unavailable"
+    "3": "capability_unavailable",
+    "4": "partial_or_incomplete"
   },
   "storage_modes": ["local", "staged"],
   "arbitrary_regular_files_media": "other",

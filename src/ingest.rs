@@ -79,21 +79,39 @@ struct EnumerationError {
     attempts: u32,
 }
 
+struct ReadDirBatch {
+    entries: Vec<RawEntry>,
+    errors: Vec<(String, &'static str, io::Error)>,
+}
+
 trait TreeFs {
-    fn read_dir(&self, dir: &Path) -> io::Result<Vec<RawEntry>>;
+    fn read_dir(&self, dir: &Path) -> io::Result<ReadDirBatch>;
     fn file_len(&self, path: &Path) -> io::Result<Option<u64>>;
 }
 
 struct RealFs;
 
 impl TreeFs for RealFs {
-    fn read_dir(&self, dir: &Path) -> io::Result<Vec<RawEntry>> {
-        let mut out = Vec::new();
+    fn read_dir(&self, dir: &Path) -> io::Result<ReadDirBatch> {
+        let mut entries = Vec::new();
+        let mut errors = Vec::new();
         for ent in fs::read_dir(dir)? {
-            let ent = ent?;
+            let ent = match ent {
+                Ok(e) => e,
+                Err(e) => {
+                    errors.push(("<entry>".to_string(), "dir_entry", e));
+                    continue;
+                }
+            };
             let path = ent.path();
             let name = ent.file_name();
-            let ft = ent.file_type()?;
+            let ft = match ent.file_type() {
+                Ok(t) => t,
+                Err(e) => {
+                    errors.push((name.to_string_lossy().into_owned(), "file_type", e));
+                    continue;
+                }
+            };
             let kind = if ft.is_symlink() {
                 EntryKind::Symlink
             } else if ft.is_dir() {
@@ -103,9 +121,9 @@ impl TreeFs for RealFs {
             } else {
                 EntryKind::Other
             };
-            out.push(RawEntry { path, name, kind });
+            entries.push(RawEntry { path, name, kind });
         }
-        Ok(out)
+        Ok(ReadDirBatch { entries, errors })
     }
 
     fn file_len(&self, path: &Path) -> io::Result<Option<u64>> {
@@ -190,11 +208,11 @@ fn walk_tree_resilient(
     };
     let mut stack = vec![root.to_path_buf()];
     let mut last_progress = Instant::now();
-    let mut last_progress_visited: i64 = 0;
+    let mut last_progress_seen: i64 = 0;
 
     while let Some(dir) = stack.pop() {
         let is_root = dir == root;
-        let (mut entries, attempts) = match retry_op(retry_delays, || fs_impl.read_dir(&dir)) {
+        let (batch, attempts) = match retry_op(retry_delays, || fs_impl.read_dir(&dir)) {
             Ok(v) => v,
             Err((e, attempts)) => {
                 if is_root {
@@ -228,9 +246,42 @@ fn walk_tree_resilient(
         if attempts > 1 {
             res.retried_recoveries += 1;
         }
+        for (entry_name, stage, e) in batch.errors {
+            let rel_dir = dir
+                .strip_prefix(root)
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let rel = if rel_dir.is_empty() {
+                entry_name
+            } else {
+                format!("{rel_dir}/{entry_name}")
+            };
+            let ee = EnumerationError {
+                path: rel,
+                stage,
+                error_kind: format!("{:?}", e.kind()),
+                os_error: e.raw_os_error(),
+                attempts: 1,
+            };
+            res.walk_errors += 1;
+            if res.enumeration_errors.len() < MAX_ENUM_ERRORS {
+                res.enumeration_errors.push(ee.clone());
+            }
+            on_error(&ee);
+        }
+        let mut entries = batch.entries;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         let mut subdirs = Vec::new();
         for ent in entries {
+            let seen_total = res.visited + res.excluded;
+            if (seen_total - last_progress_seen) >= 1_000
+                || last_progress.elapsed() >= Duration::from_secs(5)
+            {
+                on_progress(res.visited, res.paths.len(), res.walk_errors);
+                last_progress = Instant::now();
+                last_progress_seen = seen_total;
+            }
             let name_lossy = ent.name.to_string_lossy();
             if (allow_home_in_root && ent.path == home)
                 || name_lossy.starts_with('.')
@@ -240,11 +291,7 @@ fn walk_tree_resilient(
                 res.excluded += 1;
                 continue;
             }
-            if ent.kind == EntryKind::Dir {
-                subdirs.push(ent.path);
-                continue;
-            }
-            // Verify UTF-8 relative path without aborting enumeration.
+            // Verify UTF-8 relative path on both directories and files before descending.
             let rel_ok = ent
                 .path
                 .strip_prefix(root)
@@ -270,6 +317,10 @@ fn walk_tree_resilient(
                     res.enumeration_errors.push(ee.clone());
                 }
                 on_error(&ee);
+                continue;
+            }
+            if ent.kind == EntryKind::Dir {
+                subdirs.push(ent.path);
                 continue;
             }
             res.visited += 1;
@@ -317,13 +368,6 @@ fn walk_tree_resilient(
                 res.filtered_out += 1;
             } else {
                 res.paths.push((ent.path, kind, sz));
-            }
-            if (res.visited - last_progress_visited) >= 1_000
-                || last_progress.elapsed() >= Duration::from_secs(5)
-            {
-                on_progress(res.visited, res.paths.len(), res.walk_errors);
-                last_progress = Instant::now();
-                last_progress_visited = res.visited;
             }
         }
         for sd in subdirs.into_iter().rev() {
@@ -1044,7 +1088,12 @@ pub fn index(
         for fc in deduped_files {
             wr.visited += 1;
             if let Some(kind) = classify_file(&fc, include_all_files) {
-                let sz = fc.metadata()?.len();
+                let md = fc.symlink_metadata()?;
+                if md.file_type().is_symlink() || !md.file_type().is_file() {
+                    wr.excluded += 1;
+                    continue;
+                }
+                let sz = md.len();
                 wr.supported += 1;
                 if kind == "other" {
                     wr.other_files += 1;
@@ -1494,18 +1543,15 @@ pub fn index(
         let mut reason = None;
         let mut data = None;
         let mut eff_attrs = existing_populated.clone();
-        if !needs_extract {
+        let (outcome_key, outcome_err): (&'static str, Option<(String, bool)>) = if !needs_extract {
             if let Some(err) = &preserved_prev_err {
-                if errors.len() < 100 {
-                    errors.push(json!({"path":rel,"reason":err,"cached":true}));
-                }
-                inc(&mut counts, "failed");
+                ("failed", Some((err.clone(), true)))
             } else if existing_asset.is_none() {
-                inc(&mut counts, "indexed");
+                ("indexed", None)
             } else if same_path_prev {
-                inc(&mut counts, "unchanged");
+                ("unchanged", None)
             } else {
-                inc(&mut counts, "duplicate");
+                ("duplicate", None)
             }
         } else {
             for a in &req_applicable {
@@ -1571,15 +1617,12 @@ pub fn index(
             }))?;
             if let Some(err) = r["error"].as_str() {
                 reason = Some(err.to_owned());
-                if errors.len() < 100 {
-                    errors.push(json!({"path":rel,"reason":err}));
-                }
-                inc(&mut counts, "failed")
+                ("failed", Some((err.to_owned(), false)))
             } else {
                 data = Some(r["ok"].take());
-                inc(&mut counts, "indexed")
+                ("indexed", None)
             }
-        }
+        };
         match stamp(&path) {
             Ok(after_sig) if after_sig == signature => {}
             _ => {
@@ -1604,6 +1647,16 @@ pub fn index(
                     ),
                 );
                 continue;
+            }
+        }
+        inc(&mut counts, outcome_key);
+        if let Some((err_msg, cached)) = outcome_err {
+            if errors.len() < MAX_ENUM_ERRORS {
+                if cached {
+                    errors.push(json!({"path": rel, "reason": err_msg, "cached": true}));
+                } else {
+                    errors.push(json!({"path": rel, "reason": err_msg}));
+                }
             }
         }
         let eff_policy = if needs_extract {
@@ -2001,7 +2054,7 @@ mod tests {
     }
 
     impl TreeFs for MockFs {
-        fn read_dir(&self, dir: &Path) -> io::Result<Vec<RawEntry>> {
+        fn read_dir(&self, dir: &Path) -> io::Result<ReadDirBatch> {
             let mut fr = self.fail_remaining.borrow_mut();
             if let Some((rem, code)) = fr.get_mut(dir) {
                 if *rem > 0 {
@@ -2009,7 +2062,10 @@ mod tests {
                     return Err(io::Error::from_raw_os_error(*code));
                 }
             }
-            Ok(self.dirs.get(dir).cloned().unwrap_or_default())
+            Ok(ReadDirBatch {
+                entries: self.dirs.get(dir).cloned().unwrap_or_default(),
+                errors: Vec::new(),
+            })
         }
         fn file_len(&self, path: &Path) -> io::Result<Option<u64>> {
             Ok(self.sizes.get(path).copied())
