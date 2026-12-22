@@ -82,13 +82,13 @@ def encode(inp):
     return (vec / np.linalg.norm(vec)).tolist()
 
 
-def recognize(im):
+def ocr_pass(im, layout):
     buf = io.BytesIO()
     copy = im.convert("RGB")
     copy.thumbnail((2200, 2200))
     copy.save(buf, "PNG")
     p = subprocess.run(
-        ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "11"],
+        ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", layout],
         input=buf.getvalue(),
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -100,6 +100,63 @@ def recognize(im):
     return p.stdout.decode(errors="replace")
 
 
+def recognize(im):
+    # Sparse mode finds signs. On a financial scan reconstruct columns and rows.
+    sparse = ocr_pass(im, "11")
+    if re.search(
+        r"\b(cash|total|invoice|receipt|subtotal|tendered|amount|rounding)\b",
+        sparse,
+        re.I,
+    ):
+        block = ocr_pass(im, "6")
+        if "receipt" in classify(block)[0] or (
+            "receipt" not in classify(sparse)[0] and "invoice" in classify(block)[0]
+        ):
+            return block
+    return sparse
+
+
+def total_candidates(text):
+    # Require a line-item label and one explicit amount. Never compute missing digits.
+    best = 0
+    results = {}
+    for line in text.splitlines():
+        match = re.match(
+            r"^\s*((?:grand\s+)?total)\b(.{0,42}?)\b(\d{1,8}[.,]\s?\d\d)\s*[\W_]*$",
+            line,
+            re.I,
+        )
+        if not match:
+            continue
+        label, qualifier, value = match.groups()
+        if re.search(
+            r"\b(sub|quantity|qty|items?|tax|gst summary|excl\w*|discount|change|cash|due|balance)\b",
+            qualifier,
+            re.I,
+        ):
+            continue
+        if re.search(r"\d[.,]\d\d|[-−]", qualifier):
+            continue
+        # Prefer explicit rounded/grand totals over pre-rounding amounts.
+        rank = 2 if re.search(r"grand|round(?:ed)?\b", label + qualifier, re.I) else 1
+        if rank < best:
+            continue
+        if rank > best:
+            results.clear()
+        best = rank
+        currency = re.search(r"\b(USD|MYR|EUR|CAD|GBP|AUD)\b", qualifier)
+        amount = value.replace(",", ".").replace(" ", "")
+        results[(amount, currency[1] if currency else None)] = line.strip()
+    for (amount, currency), line in results.items():
+        yield dict(
+            method="rule",
+            field="total_candidate",
+            version="amount-2",
+            value={"decimal": amount, "currency": currency},
+            excerpt=line,
+        )
+
+
 def classify(text):
     norm = " ".join(text.casefold().split())
     labels = []
@@ -108,44 +165,54 @@ def classify(text):
     def rule(kind, why):
         labels.append(kind)
         evidence.append(
-            dict(method="rule", version="doc-1", field="kind", value=kind, excerpt=why)
+            dict(method="rule", version="doc-2", field="kind", value=kind, excerpt=why)
         )
 
-    if re.search(r"\b(invoice|bill to)\b", norm) and re.search(
+    heading = re.search(
+        r"(?im)^\s*(?:tax\s+)?invoice(?:\s*(?:#|no\b|number|:|\d)|\s*$)|^\s*bill to\b",
+        text,
+    )
+    if heading and re.search(
         r"\b(amount due|balance due|due date|payment terms)\b", norm
     ):
-        rule("invoice", "billing + payment terms")
-    if (
-        re.search(r"\b(receipt|cash tendered|paid by|payment received)\b", norm)
-        and re.search(r"\b(total|subtotal|change|tax)\b", norm)
-        and re.search(r"\d+[.,]\d\d\b", norm)
-    ):
-        rule("receipt", "transaction + amount + total or tax")
-        values = re.findall(
-            r"(?im)^[ \t]*(?:grand )?total[: \t]+([A-Z]{3} |[$])?(\d+\.\d{2})[ \t]*$",
+        rule("invoice", "invoice heading and billing terms")
+    price = bool(re.search(r"\b\d+[.,]\s?\d\d\b", norm))
+    transaction = bool(
+        re.search(
+            r"\b(cash|change|paid by|payment received|tendered|loyalty card)\b", norm
+        )
+    )
+    ticket = bool(
+        re.search(r"(?im)^.{0,18}\b(receipt|tax invoice|cash bill|cash sales)\b", text)
+    )
+    summary = bool(
+        re.search(
+            r"(?im)^\W*(?:(?:grand|sub)\s*)?(total|change|rounding|amount|tax)\b.{0,55}$",
             text,
         )
-        for mark, amount in values:
-            evidence.append(
-                dict(
-                    method="rule",
-                    field="total_candidate",
-                    version="amount-1",
-                    value={
-                        "decimal": amount,
-                        "currency": mark.strip().upper()
-                        if len(mark.strip()) == 3
-                        else None,
-                    },
-                    excerpt="Total " + mark + amount,
-                )
-            )
-    if re.search(
+    )
+    register = bool(
+        re.search(r"\b(rounding|gst)\b", norm)
+        and re.search(r"\b(qty|subtotal|sub total|total sales)\b", norm)
+    )
+    if price and summary and (ticket or transaction or register):
+        rule("receipt", "short summary line, monetary amount and purchase cues")
+        evidence.extend(total_candidates(text))
+    instrument = re.search(
         r"\b(agreement|contract|lease|affidavit|court order)\b", norm
-    ) and re.search(
-        r"\b(governing law|parties|hereby|witnesseth|shall|jurisdiction)\b", norm
+    )
+    clause = re.search(
+        r"\b(governing law|hereby|witnesseth|jurisdiction|the parties|this agreement|this lease|this contract)\b",
+        norm,
+    )
+    if (
+        instrument
+        and clause
+        and re.search(
+            r"\b(shall|parties|hereby|governing law|witnesseth|jurisdiction)\b", norm
+        )
     ):
-        rule("legal", "legal instrument + clause or parties")
+        rule("legal", "instrument and operative clause")
     return labels or ["unknown"], evidence
 
 

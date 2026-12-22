@@ -190,7 +190,7 @@ pub fn index(home: &Path, opts: Index) -> Result<(Value, i32)> {
             separate(&root, Path::new(&other))?;
         }
     }
-    let policy = format!("extract-1:{}:{}:{}", opts.ocr, opts.embed, opts.stride_ms);
+    let policy = format!("extract-2:{}:{}:{}", opts.ocr, opts.embed, opts.stride_ms);
     ensure!(
         scalar(&c, "SELECT count(*) FROM assets")? == 0
             || c.query_row(

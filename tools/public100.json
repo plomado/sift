@@ -1,0 +1,842 @@
+[
+  {
+    "group": "photo",
+    "name": "photo00.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n01440764_tench.JPEG",
+    "label": "tench",
+    "sha256": "98f7e89b26142f7bdb61f3a627dee89729b0bb07a29e9e7f3be9d394c00c6f01"
+  },
+  {
+    "group": "photo",
+    "name": "photo01.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n01601694_water_ouzel.JPEG",
+    "label": "water ouzel",
+    "sha256": "fd4af7913f83e7f706bcb75777a7bbeb8fbdbb8d3c795d26d390198bc4655261"
+  },
+  {
+    "group": "photo",
+    "name": "photo02.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n01682714_American_chameleon.JPEG",
+    "label": "American chameleon",
+    "sha256": "aa1d7d78d8d0d109e0b4aa6ac264409fa8411013cfec46c95ed263982691446e"
+  },
+  {
+    "group": "photo",
+    "name": "photo03.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n01740131_night_snake.JPEG",
+    "label": "night snake",
+    "sha256": "cc7bf324500392f8ce3798a8c62fdc71ea1912448b654a1ef9987da5fcaeade2"
+  },
+  {
+    "group": "photo",
+    "name": "photo04.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n01795545_black_grouse.JPEG",
+    "label": "black grouse",
+    "sha256": "ce67393727d54c70be8bc27e71c8efadc8abc45b1378a8113709eef26fa25a87"
+  },
+  {
+    "group": "photo",
+    "name": "photo05.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n01860187_black_swan.JPEG",
+    "label": "black swan",
+    "sha256": "8ca32c93d079f636e130e8f73bb090b0a96145e0b46dad6b5b6e96906a6f68b1"
+  },
+  {
+    "group": "photo",
+    "name": "photo06.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n01980166_fiddler_crab.JPEG",
+    "label": "fiddler crab",
+    "sha256": "536b133f753589c1dd4b8b1626cdcd5e28b0a98e203817103293a48721a3e35b"
+  },
+  {
+    "group": "photo",
+    "name": "photo07.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n02027492_red-backed_sandpiper.JPEG",
+    "label": "red-backed sandpiper",
+    "sha256": "f72fa8150c444eda7eae83b87197a274216a858aa442ac81bc47b6a107104875"
+  },
+  {
+    "group": "photo",
+    "name": "photo08.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n02088094_Afghan_hound.JPEG",
+    "label": "Afghan hound",
+    "sha256": "8ba8ac41116ccb9655ef2faa8d992c78b5463f394a415f60be9bd9f6bddaf9d7"
+  },
+  {
+    "group": "photo",
+    "name": "photo09.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n02093428_American_Staffordshire_terrier.JPEG",
+    "label": "American Staffordshire terrier",
+    "sha256": "1f979f7d0126e0b71d17af5bacaac2985a353a7ea8729efcb2be35b63b28fe41"
+  },
+  {
+    "group": "photo",
+    "name": "photo10.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n02097474_Tibetan_terrier.JPEG",
+    "label": "Tibetan terrier",
+    "sha256": "3ba6ddf33c4cd9400f8ffa2a40a58bb0f39cc0decc4b0ee50b6c5fe5f021b57e"
+  },
+  {
+    "group": "photo",
+    "name": "photo11.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n02102480_Sussex_spaniel.JPEG",
+    "label": "Sussex spaniel",
+    "sha256": "fa41e4e50f096729d46e9f354b2639a929bcef131881c9425217328606c96e69"
+  },
+  {
+    "group": "photo",
+    "name": "photo12.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n02107908_Appenzeller.JPEG",
+    "label": "Appenzeller",
+    "sha256": "f420b51299101f08c6b931b1e0b14cdd13df3fce9dd886e736e4004af8849517"
+  },
+  {
+    "group": "photo",
+    "name": "photo13.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n02112137_chow.JPEG",
+    "label": "chow",
+    "sha256": "9b4d4025b528d2cf72d388fec26c5d25210e5556b978d5970c84c1502ec3e06b"
+  },
+  {
+    "group": "photo",
+    "name": "photo14.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n02120505_grey_fox.JPEG",
+    "label": "grey fox",
+    "sha256": "f17a4cc2db548492c0ca7719a41f547734b64d82e76f52cd9fee96169ad03f73"
+  },
+  {
+    "group": "photo",
+    "name": "photo15.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n02165105_tiger_beetle.JPEG",
+    "label": "tiger beetle",
+    "sha256": "fae69ae44e4c4a4fbb207816acda900e73498248863df87fb095b27ca257e63a"
+  },
+  {
+    "group": "photo",
+    "name": "photo16.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n02268853_damselfly.JPEG",
+    "label": "damselfly",
+    "sha256": "f6555476b510b9f4407ed0f55bd633f42ae193288374048a88be46f2a1451ead"
+  },
+  {
+    "group": "photo",
+    "name": "photo17.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n02391049_zebra.JPEG",
+    "label": "zebra",
+    "sha256": "ca35cfbead9763232ee94ccb8a9d3a2e2e0bff576a1e22221b210589f6c7bd42"
+  },
+  {
+    "group": "photo",
+    "name": "photo18.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n02444819_otter.JPEG",
+    "label": "otter",
+    "sha256": "99a200242f2d0d429ad505a43f1a1fe1d6c79496af6dcd801b4b7465ca5713ba"
+  },
+  {
+    "group": "photo",
+    "name": "photo19.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n02493509_titi.JPEG",
+    "label": "titi",
+    "sha256": "530ccae6cf280ac25ed1eb4336cfb7caaddbff3827c94b1fad96e87732ec7c65"
+  },
+  {
+    "group": "photo",
+    "name": "photo20.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n02669723_academic_gown.JPEG",
+    "label": "academic gown",
+    "sha256": "58de6404a2dee90d7dd6c7f7ef46513c72b411c1f355df33a5011deb8a63b57e"
+  },
+  {
+    "group": "photo",
+    "name": "photo21.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n02787622_banjo.JPEG",
+    "label": "banjo",
+    "sha256": "505eb494271d93a3d785d28f528384b862eeebafdfc2cd149a41aba3c84c3de6"
+  },
+  {
+    "group": "photo",
+    "name": "photo22.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n02823428_beer_bottle.JPEG",
+    "label": "beer bottle",
+    "sha256": "4d1290062390c7084e754c60e6ebfc6d07605482971d264840dcc9598ffb76a0"
+  },
+  {
+    "group": "photo",
+    "name": "photo23.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n02894605_breakwater.JPEG",
+    "label": "breakwater",
+    "sha256": "76651976d12bd3d0f70fa7c75bca49bdc0414a33b4c65ab148e635015fa37d21"
+  },
+  {
+    "group": "photo",
+    "name": "photo24.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n02977058_cash_machine.JPEG",
+    "label": "cash machine",
+    "sha256": "c10dad60ce5f6efc8a04424b39a89eb4da58e23a9baa7e7f200f4a46b1d101a3"
+  },
+  {
+    "group": "photo",
+    "name": "photo25.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n03042490_cliff_dwelling.JPEG",
+    "label": "cliff dwelling",
+    "sha256": "bb553e0db1e4cd6f9259da433f2ae0c2e30e79419cee61204af545ad519c07ad"
+  },
+  {
+    "group": "photo",
+    "name": "photo26.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n03131574_crib.JPEG",
+    "label": "crib",
+    "sha256": "daf6902ab40b2ce2bd7a21ccc19d4bb2a4be4430248cf87877bde2156821b574"
+  },
+  {
+    "group": "photo",
+    "name": "photo27.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n03240683_drilling_platform.JPEG",
+    "label": "drilling platform",
+    "sha256": "86fd32b07caa0e70d68a27e0117586e45b7ca17ff1ca90fea970fd2f3388b732"
+  },
+  {
+    "group": "photo",
+    "name": "photo28.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n03379051_football_helmet.JPEG",
+    "label": "football helmet",
+    "sha256": "37bbffd89a7f643b4c7bb06da80a1a429c6fa87ff3114c6e0826fa42de3370ff"
+  },
+  {
+    "group": "photo",
+    "name": "photo29.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n03457902_greenhouse.JPEG",
+    "label": "greenhouse",
+    "sha256": "d5fe517306a2ead2989605d6010771c59175ccb57c8b7a9f6f8de09dd6988f20"
+  },
+  {
+    "group": "photo",
+    "name": "photo30.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n03532672_hook.JPEG",
+    "label": "hook",
+    "sha256": "9cc465fb61ba100c9d7c45195ba5071bc7e2ace4ceb93a71787799e00a113932"
+  },
+  {
+    "group": "photo",
+    "name": "photo31.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n03642806_laptop.JPEG",
+    "label": "laptop",
+    "sha256": "09eda3a2d823834e59e3db73b9a0a02858d1180f54d620a5a143dceb2b7d691b"
+  },
+  {
+    "group": "photo",
+    "name": "photo32.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n03717622_manhole_cover.JPEG",
+    "label": "manhole cover",
+    "sha256": "0554c0a5cc11dd4863798a5e087aaff50e3461d02ac6886dae8b0f3d7db16366"
+  },
+  {
+    "group": "photo",
+    "name": "photo33.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n03776460_mobile_home.JPEG",
+    "label": "mobile home",
+    "sha256": "96a181b66035ec2564efd17f5e557d734ab9363753710614354b7af146d7d1a4"
+  },
+  {
+    "group": "photo",
+    "name": "photo34.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n03825788_nipple.JPEG",
+    "label": "nipple",
+    "sha256": "0c9df39f781fb93bfc22b97ea7c21790c0011e79fbbd524c703b16df3a678c14"
+  },
+  {
+    "group": "photo",
+    "name": "photo35.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n03887697_paper_towel.JPEG",
+    "label": "paper towel",
+    "sha256": "dc7edfb3367a479026537048405b6808228e0082068e27e05532ca32da2b237f"
+  },
+  {
+    "group": "photo",
+    "name": "photo36.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n03937543_pill_bottle.JPEG",
+    "label": "pill bottle",
+    "sha256": "f60dcd329442460a250bc4e85fa6b6816b405c0f23c26b2025c8a9e555e3c904"
+  },
+  {
+    "group": "photo",
+    "name": "photo37.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n03995372_power_drill.JPEG",
+    "label": "power drill",
+    "sha256": "7d0bcfb96eee74974609aae42a2e3ebd177609dc57af6f8445ff4f8cab0422b5"
+  },
+  {
+    "group": "photo",
+    "name": "photo38.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n04070727_refrigerator.JPEG",
+    "label": "refrigerator",
+    "sha256": "8d6716a12f870ae114c6e4fc0e5162ec349fb1272900612549033f89c3409f74"
+  },
+  {
+    "group": "photo",
+    "name": "photo39.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n04147183_schooner.JPEG",
+    "label": "schooner",
+    "sha256": "9cc1ce15c3e290d807c264171c8f12cdc1773a04a3c7fa57a1593957c3f34616"
+  },
+  {
+    "group": "photo",
+    "name": "photo40.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n04243546_slot.JPEG",
+    "label": "slot",
+    "sha256": "02958fd14aa92a76d0536111cde4092debe316d626a704bcdafb19eb81cc0fb0"
+  },
+  {
+    "group": "photo",
+    "name": "photo41.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n04310018_steam_locomotive.JPEG",
+    "label": "steam locomotive",
+    "sha256": "2cab8c311c0f78101ffe9ddd9abfe662a836c84e4aa846c92eb197d4db1cf8b9"
+  },
+  {
+    "group": "photo",
+    "name": "photo42.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n04367480_swab.JPEG",
+    "label": "swab",
+    "sha256": "ec6a361f1c750ef9a70447dd93dda2a6e3e817e092555266c66af5851ddcb5ef"
+  },
+  {
+    "group": "photo",
+    "name": "photo43.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n04443257_tobacco_shop.JPEG",
+    "label": "tobacco shop",
+    "sha256": "0d452cb22517a87e0cc3dc9c1beab4b13e9ee98c77c07d4a3ec1e2d626f42b1b"
+  },
+  {
+    "group": "photo",
+    "name": "photo44.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n04509417_unicycle.JPEG",
+    "label": "unicycle",
+    "sha256": "6f4848a733f5761571d559beb369a405be329918e6ce948d4a3054804c9aded7"
+  },
+  {
+    "group": "photo",
+    "name": "photo45.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n04562935_water_tower.JPEG",
+    "label": "water tower",
+    "sha256": "fcae5e8802f19218853000c199437ce1bce95f281856370d28652b0945d9bce6"
+  },
+  {
+    "group": "photo",
+    "name": "photo46.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n06874185_traffic_light.JPEG",
+    "label": "traffic light",
+    "sha256": "693a3042c68506b15438d531facf201740ab4809ea940798d186a08f017154f0"
+  },
+  {
+    "group": "photo",
+    "name": "photo47.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n07716906_spaghetti_squash.JPEG",
+    "label": "spaghetti squash",
+    "sha256": "67f17f1e6577412620ad6808d24b36a783632bfef530f3bfe985bb794905a3c5"
+  },
+  {
+    "group": "photo",
+    "name": "photo48.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n07836838_chocolate_sauce.JPEG",
+    "label": "chocolate sauce",
+    "sha256": "63caa337a29c8d4f9e7448ce5cdda80139b1e3973376c213514539b065d1eed5"
+  },
+  {
+    "group": "photo",
+    "name": "photo49.jpg",
+    "url": "https://raw.githubusercontent.com/EliSchwartz/imagenet-sample-images/bc69043e2862758a1906c6a24a792bb28c6bb2ff/n09472597_volcano.JPEG",
+    "label": "volcano",
+    "sha256": "7fd981c98b35c074979e024aee194e8ba574ba040defa848dde5f330d79dee48"
+  },
+  {
+    "group": "receipt",
+    "name": "scan00.jpg",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/img/000.jpg",
+    "label": null,
+    "sha256": "8b85d2c325c68579b53446177602709a8f8faeeec710912f62b6ad369234887c"
+  },
+  {
+    "group": "answer",
+    "name": "scan00.json",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/key/000.json",
+    "label": null,
+    "sha256": "42feaea1afa37bad13003176b455f41db00272eaccc848146611d9e8639d4b85"
+  },
+  {
+    "group": "receipt",
+    "name": "scan01.jpg",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/img/001.jpg",
+    "label": null,
+    "sha256": "4e7bb7f427732e769eafc6f6eed5a92eedccf96bc0c711f46466462b98916c73"
+  },
+  {
+    "group": "answer",
+    "name": "scan01.json",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/key/001.json",
+    "label": null,
+    "sha256": "b12132202b9eb52fe786da52e9eb54ccbbcc2b4fdd5a1e7f4d4256a3718683e3"
+  },
+  {
+    "group": "receipt",
+    "name": "scan02.jpg",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/img/002.jpg",
+    "label": null,
+    "sha256": "c5995745cc13c8570fe0914567124d65e29df3ea4dd91713badb9e7217bc2db1"
+  },
+  {
+    "group": "answer",
+    "name": "scan02.json",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/key/002.json",
+    "label": null,
+    "sha256": "38ce0cd86e342c3b315e119f60fa572239586aa1d657652a7d48c858cee7ac56"
+  },
+  {
+    "group": "receipt",
+    "name": "scan03.jpg",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/img/003.jpg",
+    "label": null,
+    "sha256": "8d8707fd37e0bd756ac858cd6c71a93b26cc407110ca87655b66584108b79bf6"
+  },
+  {
+    "group": "answer",
+    "name": "scan03.json",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/key/003.json",
+    "label": null,
+    "sha256": "16b9e1d01385d9bd0b0e5eb7fc188c9125e7ac7aa2567222373c3b972d9f0a97"
+  },
+  {
+    "group": "receipt",
+    "name": "scan04.jpg",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/img/004.jpg",
+    "label": null,
+    "sha256": "6214852fce616f6776900bf4a90b68ff267748ac61fa6f7290fac915684f7ac4"
+  },
+  {
+    "group": "answer",
+    "name": "scan04.json",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/key/004.json",
+    "label": null,
+    "sha256": "94bc6e5cbd8599f192e98c9db976e584271b171343a6f4a7efdae915bab02b17"
+  },
+  {
+    "group": "receipt",
+    "name": "scan05.jpg",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/img/005.jpg",
+    "label": null,
+    "sha256": "44a286c3d1a2962115dd06bf7987924ddfdd7e7254f54c7e849f1140f14f7d63"
+  },
+  {
+    "group": "answer",
+    "name": "scan05.json",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/key/005.json",
+    "label": null,
+    "sha256": "b695fc5d2bd4a5d6d110a477e804972fe6a697aa8922344b42459f1633213c45"
+  },
+  {
+    "group": "receipt",
+    "name": "scan06.jpg",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/img/006.jpg",
+    "label": null,
+    "sha256": "37d946848416af4747cecc6563d0b91b2ed39a8d46222b1647d546c59ae43dad"
+  },
+  {
+    "group": "answer",
+    "name": "scan06.json",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/key/006.json",
+    "label": null,
+    "sha256": "70e9e186b1b16b4fd79b1d6882eba427477adf8d671e177124ccb0542b43e2fe"
+  },
+  {
+    "group": "receipt",
+    "name": "scan07.jpg",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/img/007.jpg",
+    "label": null,
+    "sha256": "092d0cdb4f16596f919bd2b8391fa3ad8f582822cd4b58a251498373f0b9dfb1"
+  },
+  {
+    "group": "answer",
+    "name": "scan07.json",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/key/007.json",
+    "label": null,
+    "sha256": "a12137072d24d09a48bdf60cbb6cf864c9cd436fdd4ee78e4ade6530e1917339"
+  },
+  {
+    "group": "receipt",
+    "name": "scan08.jpg",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/img/008.jpg",
+    "label": null,
+    "sha256": "11be171f1a43305f9e0ae9e1548133a08900d250318ae7c4dcd357d831043445"
+  },
+  {
+    "group": "answer",
+    "name": "scan08.json",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/key/008.json",
+    "label": null,
+    "sha256": "0f348a0f7a516bc3605165ceab5163377e68e78e62cf1ac5d4506fa9ade3b9ef"
+  },
+  {
+    "group": "receipt",
+    "name": "scan09.jpg",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/img/009.jpg",
+    "label": null,
+    "sha256": "cf33124b17bc93ad5b5b5480a584a31928af05e38739c283c73a236c4b97b8b8"
+  },
+  {
+    "group": "answer",
+    "name": "scan09.json",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/key/009.json",
+    "label": null,
+    "sha256": "b590a8a64fc42bb5fcbc693d1f6b74dd808a708f3e8cac6e85a6a3257e494f09"
+  },
+  {
+    "group": "receipt",
+    "name": "scan10.jpg",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/img/010.jpg",
+    "label": null,
+    "sha256": "ae9ee3b5dc0860c10753b9fa37adc88f424e72cc546cf68ad3bc0e7d4287af7d"
+  },
+  {
+    "group": "answer",
+    "name": "scan10.json",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/key/010.json",
+    "label": null,
+    "sha256": "6006c5c1ba3e2944f12213b4e6be2d4aa1a57fa8a51132ac9ae9997e6785fc4a"
+  },
+  {
+    "group": "receipt",
+    "name": "scan11.jpg",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/img/011.jpg",
+    "label": null,
+    "sha256": "2552af055d7749bc33fba7e2c8187d234bfafc9d1a345063839c4e6b805596bb"
+  },
+  {
+    "group": "answer",
+    "name": "scan11.json",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/key/011.json",
+    "label": null,
+    "sha256": "7588bac126c8cec5a9338430afe907de04610ab3629e7a0c7362bd41de90115e"
+  },
+  {
+    "group": "receipt",
+    "name": "scan12.jpg",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/img/012.jpg",
+    "label": null,
+    "sha256": "c07bb1228ae7cc72d6510ae76dd1b6f542321d65ba38f99ad151ef64a68cafea"
+  },
+  {
+    "group": "answer",
+    "name": "scan12.json",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/key/012.json",
+    "label": null,
+    "sha256": "7337601c113d908681662c56e49f9698616b8fd6e4d1af01c703ef2b62538d01"
+  },
+  {
+    "group": "receipt",
+    "name": "scan13.jpg",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/img/013.jpg",
+    "label": null,
+    "sha256": "eb7a5def675b80ce9161af879f94b9bb161ec1d5d8dafc1c1c236bb6afe3c9f9"
+  },
+  {
+    "group": "answer",
+    "name": "scan13.json",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/key/013.json",
+    "label": null,
+    "sha256": "a1731594d3545aa2d17600828fb9d209dc1ee44bb45ee2431e81d4e16eb4d9de"
+  },
+  {
+    "group": "receipt",
+    "name": "scan14.jpg",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/img/014.jpg",
+    "label": null,
+    "sha256": "096a23d4824ba6f370defe01768be25a28a39d6fd273391b9e045191443e2956"
+  },
+  {
+    "group": "answer",
+    "name": "scan14.json",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/key/014.json",
+    "label": null,
+    "sha256": "a53fc654109daa6a4f6ec771a35838c4a487fd33a648e682d1c5c3e8da13f47d"
+  },
+  {
+    "group": "receipt",
+    "name": "scan16.jpg",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/img/016.jpg",
+    "label": null,
+    "sha256": "cf81742e708b6dda55b00856ec17ad2130e04f5caea3779a9d3e75a4f3bf5e1e"
+  },
+  {
+    "group": "answer",
+    "name": "scan16.json",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/key/016.json",
+    "label": null,
+    "sha256": "d8604d8fef8cf2676b0b527803c0aa1758106be175e12ba8ce480452da5ac5eb"
+  },
+  {
+    "group": "receipt",
+    "name": "scan17.jpg",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/img/017.jpg",
+    "label": null,
+    "sha256": "192d3f280e4995faec969496a79defb556de9d399023e0f096972f929136467e"
+  },
+  {
+    "group": "answer",
+    "name": "scan17.json",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/key/017.json",
+    "label": null,
+    "sha256": "d2f579b697101afb891eb1f501751a8f5337db9ff691751a01cfd67ad0a647a7"
+  },
+  {
+    "group": "receipt",
+    "name": "scan19.jpg",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/img/019.jpg",
+    "label": null,
+    "sha256": "f7a0f48fad6c01d504c22a061418b50e4b7a177b7b7e0ddf97fdc757d9f86a31"
+  },
+  {
+    "group": "answer",
+    "name": "scan19.json",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/key/019.json",
+    "label": null,
+    "sha256": "7efef61c0d99621ca167a2fe18aa3233b58c042212f876603746cf677f0708ff"
+  },
+  {
+    "group": "receipt",
+    "name": "scan20.jpg",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/img/020.jpg",
+    "label": null,
+    "sha256": "e0a0000905435b298437f1e46a7ca40ce895ad9209c5489b771c42b9785f9804"
+  },
+  {
+    "group": "answer",
+    "name": "scan20.json",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/key/020.json",
+    "label": null,
+    "sha256": "6a57066de64404a905d88f4d0dc3028fe37e0bead7ba9ae21f3f563d6f693316"
+  },
+  {
+    "group": "receipt",
+    "name": "scan21.jpg",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/img/021.jpg",
+    "label": null,
+    "sha256": "92b12e2d5cd73a4e7024a53422f5c86ab01bcf0ad826fe15f302626fcc0396b4"
+  },
+  {
+    "group": "answer",
+    "name": "scan21.json",
+    "url": "https://raw.githubusercontent.com/zzzDavid/ICDAR-2019-SROIE/27be4271b251c256f695acbade9a801bffe85994/data/key/021.json",
+    "label": null,
+    "sha256": "1e9e955a6506de23850cdac632b403001776b65ea08b885a599a58af03f9c8d2"
+  },
+  {
+    "group": "contract",
+    "name": "legal00.pdf",
+    "url": "https://huggingface.co/datasets/theatticusproject/cuad/resolve/a3c393f5d103fd0c516374e4fdff676c8176dcb1/CUAD_v1/full_contract_pdf/Part_I/Affiliate_Agreements/CreditcardscomInc_20070810_S-1_EX-10.33_362297_EX-10.33_Affiliate%20Agreement.pdf",
+    "label": null,
+    "sha256": "70e365473b45a7f2098ad2fd03cf87aeefd11137f22ce59d851cd4078b4d658a"
+  },
+  {
+    "group": "contract",
+    "name": "legal01.pdf",
+    "url": "https://huggingface.co/datasets/theatticusproject/cuad/resolve/a3c393f5d103fd0c516374e4fdff676c8176dcb1/CUAD_v1/full_contract_pdf/Part_I/Co_Branding/TomOnlineInc_20060501_20-F_EX-4.46_749700_EX-4.46_Co-Branding%20Agreement.pdf",
+    "label": null,
+    "sha256": "79d7376a8d3961ab2e72632a919735da62e4bdc1d30aaf573ed24479980b7611"
+  },
+  {
+    "group": "contract",
+    "name": "legal02.pdf",
+    "url": "https://huggingface.co/datasets/theatticusproject/cuad/resolve/a3c393f5d103fd0c516374e4fdff676c8176dcb1/CUAD_v1/full_contract_pdf/Part_I/Distributor/ScansourceInc_20190822_10-K_EX-10.38_11793958_EX-10.38_Distributor%20Agreement1.pdf",
+    "label": null,
+    "sha256": "3c14bb1d8755445c696494d560a7d3af0b6c4be625282e38b6ba422a4c1bde1d"
+  },
+  {
+    "group": "contract",
+    "name": "legal03.pdf",
+    "url": "https://huggingface.co/datasets/theatticusproject/cuad/resolve/a3c393f5d103fd0c516374e4fdff676c8176dcb1/CUAD_v1/full_contract_pdf/Part_I/Hosting/QuantumGroupIncFl_20090120_8-K_EX-99.2_3672910_EX-99.2_Hosting%20Agreement.pdf",
+    "label": null,
+    "sha256": "d2538508941599f64bd7831cf89d74a8bfc55bd4c3bd43022337ead91c5ac381"
+  },
+  {
+    "group": "contract",
+    "name": "legal04.pdf",
+    "url": "https://huggingface.co/datasets/theatticusproject/cuad/resolve/a3c393f5d103fd0c516374e4fdff676c8176dcb1/CUAD_v1/full_contract_pdf/Part_I/License_Agreements/PalmerSquareCapitalBdcInc_20200116_10-12GA_EX-10.6_11949289_EX-10.6_Trademark%20License%20Agreement.pdf",
+    "label": null,
+    "sha256": "d6aba43776b90b56b87ac7b2f5f30a943263688e282d3848f1463681b6d97240"
+  },
+  {
+    "group": "contract",
+    "name": "legal05.pdf",
+    "url": "https://huggingface.co/datasets/theatticusproject/cuad/resolve/a3c393f5d103fd0c516374e4fdff676c8176dcb1/CUAD_v1/full_contract_pdf/Part_I/Marketing/VertexEnergyInc_20200113_8-K_EX-10.1_11943624_EX-10.1_Marketing%20Agreement.pdf",
+    "label": null,
+    "sha256": "499d5177fa01e042ff344a1f9ae3a5f5d700abe9f7efd5beabe5f169755cab08"
+  },
+  {
+    "group": "contract",
+    "name": "legal06.pdf",
+    "url": "https://huggingface.co/datasets/theatticusproject/cuad/resolve/a3c393f5d103fd0c516374e4fdff676c8176dcb1/CUAD_v1/full_contract_pdf/Part_I/Transportation/ZtoExpressCaymanInc_20160930_F-1_EX-10.10_9752871_EX-10.10_Transportation%20Agreement.pdf",
+    "label": null,
+    "sha256": "c280c948ce15d74b8134cf46657e00b0ceb89b73bde55e66004f3ac6becf04fe"
+  },
+  {
+    "group": "contract",
+    "name": "legal07.pdf",
+    "url": "https://huggingface.co/datasets/theatticusproject/cuad/resolve/a3c393f5d103fd0c516374e4fdff676c8176dcb1/CUAD_v1/full_contract_pdf/Part_I/Affiliate_Agreements/CybergyHoldingsInc_20140520_10-Q_EX-10.27_8605784_EX-10.27_Affiliate%20Agreement.pdf",
+    "label": null,
+    "sha256": "5ff941d3f3f1b098af57818d5b78fb6226a9f2abe6e910f6e22cdaab95a4f3bd"
+  },
+  {
+    "group": "contract",
+    "name": "legal08.pdf",
+    "url": "https://huggingface.co/datasets/theatticusproject/cuad/resolve/a3c393f5d103fd0c516374e4fdff676c8176dcb1/CUAD_v1/full_contract_pdf/Part_I/Affiliate_Agreements/DigitalCinemaDestinationsCorp_20111220_S-1_EX-10.10_7346719_EX-10.10_Affiliate%20Agreement.pdf",
+    "label": null,
+    "sha256": "bdb7d1532a642920cd915516243718bfbcf6c436248902c58b97c4cc005b317d"
+  },
+  {
+    "group": "contract",
+    "name": "legal09.pdf",
+    "url": "https://huggingface.co/datasets/theatticusproject/cuad/resolve/a3c393f5d103fd0c516374e4fdff676c8176dcb1/CUAD_v1/full_contract_pdf/Part_I/Affiliate_Agreements/LinkPlusCorp_20050802_8-K_EX-10_3240252_EX-10_Affiliate%20Agreement.pdf",
+    "label": null,
+    "sha256": "d3d4d0b6fae30ae4bc84d85ec30b745433e43f00d2aaab1487839a56eea2069c"
+  },
+  {
+    "group": "contract",
+    "name": "legal10.pdf",
+    "url": "https://huggingface.co/datasets/theatticusproject/cuad/resolve/a3c393f5d103fd0c516374e4fdff676c8176dcb1/CUAD_v1/full_contract_pdf/Part_I/Affiliate_Agreements/SouthernStarEnergyInc_20051202_SB-2A_EX-9_801890_EX-9_Affiliate%20Agreement.pdf",
+    "label": null,
+    "sha256": "a424f4fcda1f1123a7e8948f8ca00f5ce854455acf10fc12986adf8ab675c041"
+  },
+  {
+    "group": "contract",
+    "name": "legal11.pdf",
+    "url": "https://huggingface.co/datasets/theatticusproject/cuad/resolve/a3c393f5d103fd0c516374e4fdff676c8176dcb1/CUAD_v1/full_contract_pdf/Part_I/Affiliate_Agreements/SteelVaultCorp_20081224_10-K_EX-10.16_3074935_EX-10.16_Affiliate%20Agreement.pdf",
+    "label": null,
+    "sha256": "188efe38ab1c503183e853ee80857ec2b14cb8e3b3c4b7b770ed64d7ebee8e50"
+  },
+  {
+    "group": "contract",
+    "name": "legal12.pdf",
+    "url": "https://huggingface.co/datasets/theatticusproject/cuad/resolve/a3c393f5d103fd0c516374e4fdff676c8176dcb1/CUAD_v1/full_contract_pdf/Part_I/Affiliate_Agreements/TubeMediaCorp_20060310_8-K_EX-10.1_513921_EX-10.1_Affiliate%20Agreement.pdf",
+    "label": null,
+    "sha256": "8a4eff8f8bcb90448999218e65ee08a5676a60d1df9e0a6f31631c5e1861f3b1"
+  },
+  {
+    "group": "contract",
+    "name": "legal13.pdf",
+    "url": "https://huggingface.co/datasets/theatticusproject/cuad/resolve/a3c393f5d103fd0c516374e4fdff676c8176dcb1/CUAD_v1/full_contract_pdf/Part_I/Affiliate_Agreements/UnionDentalHoldingsInc_20050204_8-KA_EX-10_3345577_EX-10_Affiliate%20Agreement.pdf",
+    "label": null,
+    "sha256": "aa8c8ef413e2d702b75f395defe090d8320b087393904e8ab53c721d7d4751c3"
+  },
+  {
+    "group": "contract",
+    "name": "legal14.pdf",
+    "url": "https://huggingface.co/datasets/theatticusproject/cuad/resolve/a3c393f5d103fd0c516374e4fdff676c8176dcb1/CUAD_v1/full_contract_pdf/Part_I/Affiliate_Agreements/UsioInc_20040428_SB-2_EX-10.11_1723988_EX-10.11_Affiliate%20Agreement%202.pdf",
+    "label": null,
+    "sha256": "92c7824033caca7990e5a2a047f1c7fa3fb5197ac23050c54f30ab8e9d8d5f62"
+  },
+  {
+    "group": "text",
+    "name": "rfc20.txt",
+    "url": "https://www.rfc-editor.org/rfc/rfc20.txt",
+    "label": null,
+    "sha256": "714d11bfcbc001f98cd8a92291a19e3f670c2236ad02771092e0eea826acd13a"
+  },
+  {
+    "group": "text",
+    "name": "rfc768.txt",
+    "url": "https://www.rfc-editor.org/rfc/rfc768.txt",
+    "label": null,
+    "sha256": "7dc8880e1ecef9c3f9da0db4b876a16e96bfa4f0953cc9d977d414f8f680c2f0"
+  },
+  {
+    "group": "text",
+    "name": "rfc791.txt",
+    "url": "https://www.rfc-editor.org/rfc/rfc791.txt",
+    "label": null,
+    "sha256": "6cfb387fcecfc1b72f2f69343c5b6951b5d263d708162e2b5c66ab8f394f6265"
+  },
+  {
+    "group": "text",
+    "name": "rfc793.txt",
+    "url": "https://www.rfc-editor.org/rfc/rfc793.txt",
+    "label": null,
+    "sha256": "e55b1faa35edbeecceb2400233a16ae81897bdf9c31d5b3031e91139e5ea8142"
+  },
+  {
+    "group": "text",
+    "name": "rfc826.txt",
+    "url": "https://www.rfc-editor.org/rfc/rfc826.txt",
+    "label": null,
+    "sha256": "01bc62fe6a37e90f1246ac43e8e145f1322b4ed1474836145c3da93d2bd3c8a6"
+  },
+  {
+    "group": "text",
+    "name": "rfc1034.txt",
+    "url": "https://www.rfc-editor.org/rfc/rfc1034.txt",
+    "label": null,
+    "sha256": "d6b10a71441df879cc2817d23f2dad120c8a5f87e74eba1e4ed4b743a76a891a"
+  },
+  {
+    "group": "text",
+    "name": "rfc1149.txt",
+    "url": "https://www.rfc-editor.org/rfc/rfc1149.txt",
+    "label": null,
+    "sha256": "a8660fa4f47bd5e3db1cd5d5baad983d8b6f3f1e8a1a04b8552f3c2ce8f33c18"
+  },
+  {
+    "group": "text",
+    "name": "rfc1952.txt",
+    "url": "https://www.rfc-editor.org/rfc/rfc1952.txt",
+    "label": null,
+    "sha256": "164ef0897b4cbec63abf1b57f069f3599bd0fb7c72c2a4dee21bd7e03ec9af67"
+  },
+  {
+    "group": "text",
+    "name": "rfc2324.txt",
+    "url": "https://www.rfc-editor.org/rfc/rfc2324.txt",
+    "label": null,
+    "sha256": "b11329c3fd6dbe9dddcb8dd90f18a4bf441858a6b5bfaccae5f91e5c7d2b3596"
+  },
+  {
+    "group": "text",
+    "name": "rfc4180.txt",
+    "url": "https://www.rfc-editor.org/rfc/rfc4180.txt",
+    "label": null,
+    "sha256": "5d9ec035aa40c0108362cb767c9e2d08c30f7225cb2a4715f484cb13c29b5f21"
+  },
+  {
+    "group": "video",
+    "name": "clip00.mp4",
+    "url": "https://raw.githubusercontent.com/opencv/opencv/b3adfa39137aeae5bd3a94304d31814324fb9486/doc/js_tutorials/js_assets/cup.mp4",
+    "label": null,
+    "sha256": "37db9cee98f70b1458985a15ad2e5b0183e90e24c281b534afcf812e5986154f"
+  },
+  {
+    "group": "video",
+    "name": "clip01.mp4",
+    "url": "https://raw.githubusercontent.com/opencv/opencv/b3adfa39137aeae5bd3a94304d31814324fb9486/samples/cpp/tutorial_code/calib3d/real_time_pose_estimation/Data/box.mp4",
+    "label": null,
+    "sha256": "62b744b99403f899707c43398a3822441add6160379ab6dd6c12bde9e3075f8d"
+  },
+  {
+    "group": "video",
+    "name": "clip02.mp4",
+    "url": "https://raw.githubusercontent.com/opencv/opencv_extra/74abb8ed2d0c2eea6af5dc74f613e820d4a49baf/testdata/highgui/video/rotated_metadata.mp4",
+    "label": null,
+    "sha256": "fbf61d51ea8a2d1218c4fb898c6b31acf661d578040dd964447532b1f66a6c77"
+  },
+  {
+    "group": "video",
+    "name": "clip03.mp4",
+    "url": "https://raw.githubusercontent.com/opencv/opencv_extra/74abb8ed2d0c2eea6af5dc74f613e820d4a49baf/testdata/highgui/video/big_buck_bunny.mp4",
+    "label": null,
+    "sha256": "4e28622467284da93f7575189c84f0e762b170bb7cf19667ca52929f93dcc238"
+  },
+  {
+    "group": "video",
+    "name": "clip04.mp4",
+    "url": "https://raw.githubusercontent.com/opencv/opencv_extra/74abb8ed2d0c2eea6af5dc74f613e820d4a49baf/testdata/highgui/video/negdts_h264.mp4",
+    "label": null,
+    "sha256": "513f1df559c926da6d7811925f7795f764f3058a203c0fb6b29fc79466081698"
+  }
+]

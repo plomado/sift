@@ -368,7 +368,7 @@ fn select(
         }
         let snippet: String = r.get(11)?;
         if !snippet.is_empty() {
-            ev.push(json!({"field":"text","method":r.get::<_,String>(8)?,"version":"extract-1","excerpt":snippet.chars().take(750).collect::<String>()}));
+            ev.push(json!({"field":"text","method":r.get::<_,String>(8)?,"version":"extract-2","excerpt":snippet.chars().take(750).collect::<String>()}));
         }
         ev.push(json!({"method":"metadata","field":"locator","version":"1","value":loc}));
         let data = json!({"hit_id":hit,"asset_id":hash,"segment_id":hit,"media":r.get::<_,String>(1)?,"sources":paths,
