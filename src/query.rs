@@ -92,7 +92,8 @@ pub fn status(c: &Connection) -> Result<Value> {
             || counts["unsupported"].as_u64().unwrap_or(0) > 0
             || counts["filtered_out"].as_u64().unwrap_or(0) > 0
             || counts["deferred"].as_u64().unwrap_or(0) > 0
-            || counts["partial"].as_u64().unwrap_or(0) > 0;
+            || counts["partial"].as_u64().unwrap_or(0) > 0
+            || counts["walk_errors"].as_u64().unwrap_or(0) > 0;
         list.push(json!({"alias":name,"available":available,"last_complete":last,"counts":counts}));
     }
     let has_any = scalar(c, "SELECT EXISTS(SELECT 1 FROM assets)")? == 1;

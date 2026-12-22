@@ -15,6 +15,7 @@ class StagedPartialContractTest(unittest.TestCase):
         self.assertIn("--storage", gflags)
         self.assertIn("--work-dir", gflags)
         self.assertEqual(cli["storage_modes"], ["local", "staged"])
+        self.assertEqual(cli["arbitrary_regular_files_media"], "other")
         self.assertEqual(cli["attributes"]["none_mode"], "none")
         self.assertIn("photo", cli["attributes"]["scopes"])
         self.assertIn("pdf", cli["attributes"]["scopes"])
@@ -31,7 +32,7 @@ class StagedPartialContractTest(unittest.TestCase):
         self.assertIn("logs", cmds["batch"]["supported_ops"])
         self.assertEqual(cli["limits"]["max_log_limit"], 500)
         idx_args = " ".join(cmds["index"]["args"])
-        for flag in ("--file", "--attributes", "--min-size", "--sort", "--max-files", "--no-prune", "--allow-home-in-root", "--debug"):
+        for flag in ("--file", "--attributes", "--min-size", "--sort", "--max-files", "--no-prune", "--allow-home-in-root", "--all-files", "--debug"):
             self.assertIn(flag, idx_args)
         logs_args = " ".join(cmds["logs"]["args"])
         for flag in ("--run-id", "--level", "--after-id", "--limit", "--live"):
@@ -47,6 +48,8 @@ class StagedPartialContractTest(unittest.TestCase):
         self.assertIn("v1/v2 → v3", doc)
         self.assertIn("runtime_logs", doc)
         self.assertIn("staged_live_workdir", doc)
+        self.assertIn("incomplete_enumeration", doc)
+        self.assertIn("O_NOFOLLOW | O_NONBLOCK", doc)
         self.assertIn("ATTRIBUTE_UNSUPPORTED", doc)
 
 

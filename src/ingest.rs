@@ -1,12 +1,15 @@
 use super::*;
 use fs2::FileExt;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::os::unix::fs::OpenOptionsExt;
-use walkdir::WalkDir;
+use std::time::{Duration, Instant};
 
 pub const IMPLEMENTED_ATTRS: &[&str] = &["metadata", "native_text", "ocr", "visual_embed"];
 pub const UNSUPPORTED_ATTRS: &[&str] = &["objects", "summary_plain", "summary_deep", "transcript"];
 pub const ATTR_SCOPES: &[&str] = &["photo", "video", "document", "pdf", "docx", "txt", "md"];
+const MAX_ENUM_ERRORS: usize = 100;
+const WALK_RETRY_DELAYS_MS: [u64; 2] = [25, 50];
 
 pub fn file_subtype(path: &Path, media: &str) -> &'static str {
     if media == "photo" {
@@ -14,6 +17,9 @@ pub fn file_subtype(path: &Path, media: &str) -> &'static str {
     }
     if media == "video" {
         return "video";
+    }
+    if media == "other" {
+        return "other";
     }
     match path
         .extension()
@@ -29,6 +35,9 @@ pub fn file_subtype(path: &Path, media: &str) -> &'static str {
 }
 
 pub fn is_applicable(attr: &str, media: &str, subtype: &str) -> bool {
+    if media == "other" {
+        return false;
+    }
     match attr {
         "metadata" => true,
         "native_text" => media == "document",
@@ -36,6 +45,292 @@ pub fn is_applicable(attr: &str, media: &str, subtype: &str) -> bool {
         "visual_embed" => matches!(media, "photo" | "video"),
         _ => false,
     }
+}
+
+fn classify_file(path: &Path, include_all_files: bool) -> Option<&'static str> {
+    media(path).or(if include_all_files {
+        Some("other")
+    } else {
+        None
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryKind {
+    Dir,
+    File,
+    Symlink,
+    Other,
+}
+
+#[derive(Clone, Debug)]
+struct RawEntry {
+    path: PathBuf,
+    name: OsString,
+    kind: EntryKind,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct EnumerationError {
+    path: String,
+    stage: &'static str,
+    error_kind: String,
+    os_error: Option<i32>,
+    attempts: u32,
+}
+
+trait TreeFs {
+    fn read_dir(&self, dir: &Path) -> io::Result<Vec<RawEntry>>;
+    fn file_len(&self, path: &Path) -> io::Result<Option<u64>>;
+}
+
+struct RealFs;
+
+impl TreeFs for RealFs {
+    fn read_dir(&self, dir: &Path) -> io::Result<Vec<RawEntry>> {
+        let mut out = Vec::new();
+        for ent in fs::read_dir(dir)? {
+            let ent = ent?;
+            let path = ent.path();
+            let name = ent.file_name();
+            let ft = ent.file_type()?;
+            let kind = if ft.is_symlink() {
+                EntryKind::Symlink
+            } else if ft.is_dir() {
+                EntryKind::Dir
+            } else if ft.is_file() {
+                EntryKind::File
+            } else {
+                EntryKind::Other
+            };
+            out.push(RawEntry { path, name, kind });
+        }
+        Ok(out)
+    }
+
+    fn file_len(&self, path: &Path) -> io::Result<Option<u64>> {
+        let md = path.symlink_metadata()?;
+        let ft = md.file_type();
+        if ft.is_symlink() || !ft.is_file() {
+            return Ok(None);
+        }
+        Ok(Some(md.len()))
+    }
+}
+
+fn is_retryable_walk_error(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+    ) || matches!(
+        e.raw_os_error(),
+        Some(libc::ENOENT | libc::ESTALE | libc::EINTR | libc::EAGAIN)
+    )
+}
+
+fn retry_op<T, F>(delays: &[Duration], mut f: F) -> std::result::Result<(T, u32), (io::Error, u32)>
+where
+    F: FnMut() -> io::Result<T>,
+{
+    let max_attempts = (delays.len() + 1) as u32;
+    for attempt in 1..=max_attempts {
+        match f() {
+            Ok(v) => return Ok((v, attempt)),
+            Err(e) => {
+                if attempt < max_attempts && is_retryable_walk_error(&e) {
+                    let d = delays[(attempt - 1) as usize];
+                    if !d.is_zero() {
+                        std::thread::sleep(d);
+                    }
+                    continue;
+                }
+                return Err((e, attempt));
+            }
+        }
+    }
+    unreachable!()
+}
+
+struct WalkResult {
+    paths: Vec<(PathBuf, &'static str, u64)>,
+    visited: i64,
+    supported: i64,
+    excluded: i64,
+    unsupported: i64,
+    filtered_out: i64,
+    other_files: i64,
+    walk_errors: i64,
+    retried_recoveries: i64,
+    enumeration_errors: Vec<EnumerationError>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_tree_resilient(
+    fs_impl: &dyn TreeFs,
+    root: &Path,
+    home: &Path,
+    allow_home_in_root: bool,
+    include_all_files: bool,
+    min_size_bytes: Option<u64>,
+    retry_delays: &[Duration],
+    on_error: &mut dyn FnMut(&EnumerationError),
+    on_progress: &mut dyn FnMut(i64, usize, i64),
+) -> Result<WalkResult> {
+    let mut res = WalkResult {
+        paths: Vec::new(),
+        visited: 0,
+        supported: 0,
+        excluded: 0,
+        unsupported: 0,
+        filtered_out: 0,
+        other_files: 0,
+        walk_errors: 0,
+        retried_recoveries: 0,
+        enumeration_errors: Vec::new(),
+    };
+    let mut stack = vec![root.to_path_buf()];
+    let mut last_progress = Instant::now();
+    let mut last_progress_visited: i64 = 0;
+
+    while let Some(dir) = stack.pop() {
+        let is_root = dir == root;
+        let (mut entries, attempts) = match retry_op(retry_delays, || fs_impl.read_dir(&dir)) {
+            Ok(v) => v,
+            Err((e, attempts)) => {
+                if is_root {
+                    bail!(
+                        "source root unreadable: {} ({:?}, os_error={:?}, attempts={attempts})",
+                        root.display(),
+                        e.kind(),
+                        e.raw_os_error()
+                    );
+                }
+                let rel = dir
+                    .strip_prefix(root)
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "<dir>".to_string());
+                let ee = EnumerationError {
+                    path: rel,
+                    stage: "read_dir",
+                    error_kind: format!("{:?}", e.kind()),
+                    os_error: e.raw_os_error(),
+                    attempts,
+                };
+                res.walk_errors += 1;
+                if res.enumeration_errors.len() < MAX_ENUM_ERRORS {
+                    res.enumeration_errors.push(ee.clone());
+                }
+                on_error(&ee);
+                continue;
+            }
+        };
+        if attempts > 1 {
+            res.retried_recoveries += 1;
+        }
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut subdirs = Vec::new();
+        for ent in entries {
+            let name_lossy = ent.name.to_string_lossy();
+            if (allow_home_in_root && ent.path == home)
+                || name_lossy.starts_with('.')
+                || name_lossy.to_lowercase().ends_with(".photoslibrary")
+                || matches!(ent.kind, EntryKind::Symlink | EntryKind::Other)
+            {
+                res.excluded += 1;
+                continue;
+            }
+            if ent.kind == EntryKind::Dir {
+                subdirs.push(ent.path);
+                continue;
+            }
+            // Verify UTF-8 relative path without aborting enumeration.
+            let rel_ok = ent
+                .path
+                .strip_prefix(root)
+                .ok()
+                .and_then(|p| p.to_str())
+                .is_some();
+            if !rel_ok {
+                let rel = ent
+                    .path
+                    .strip_prefix(root)
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "<path>".to_string());
+                let ee = EnumerationError {
+                    path: rel,
+                    stage: "path_utf8",
+                    error_kind: "InvalidData".to_string(),
+                    os_error: None,
+                    attempts: 1,
+                };
+                res.walk_errors += 1;
+                if res.enumeration_errors.len() < MAX_ENUM_ERRORS {
+                    res.enumeration_errors.push(ee.clone());
+                }
+                on_error(&ee);
+                continue;
+            }
+            res.visited += 1;
+            let Some(kind) = classify_file(&ent.path, include_all_files) else {
+                res.unsupported += 1;
+                continue;
+            };
+            let (sz_opt, s_attempts) = match retry_op(retry_delays, || fs_impl.file_len(&ent.path))
+            {
+                Ok(v) => v,
+                Err((e, attempts)) => {
+                    let rel = ent
+                        .path
+                        .strip_prefix(root)
+                        .ok()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "<file>".to_string());
+                    let ee = EnumerationError {
+                        path: rel,
+                        stage: "stat",
+                        error_kind: format!("{:?}", e.kind()),
+                        os_error: e.raw_os_error(),
+                        attempts,
+                    };
+                    res.walk_errors += 1;
+                    if res.enumeration_errors.len() < MAX_ENUM_ERRORS {
+                        res.enumeration_errors.push(ee.clone());
+                    }
+                    on_error(&ee);
+                    continue;
+                }
+            };
+            if s_attempts > 1 {
+                res.retried_recoveries += 1;
+            }
+            let Some(sz) = sz_opt else {
+                res.excluded += 1;
+                continue;
+            };
+            res.supported += 1;
+            if kind == "other" {
+                res.other_files += 1;
+            }
+            if min_size_bytes.is_some_and(|m| sz < m) {
+                res.filtered_out += 1;
+            } else {
+                res.paths.push((ent.path, kind, sz));
+            }
+            if (res.visited - last_progress_visited) >= 1_000
+                || last_progress.elapsed() >= Duration::from_secs(5)
+            {
+                on_progress(res.visited, res.paths.len(), res.walk_errors);
+                last_progress = Instant::now();
+                last_progress_visited = res.visited;
+            }
+        }
+        for sd in subdirs.into_iter().rev() {
+            stack.push(sd);
+        }
+    }
+    Ok(res)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,6 +437,9 @@ pub struct Index {
     /// Allow --home to be a dedicated proper subdirectory strictly inside --root (requires --storage staged)
     #[arg(long)]
     allow_home_in_root: bool,
+    /// Include arbitrary regular files (classified as media="other") for SHA+location-only hashing (automatic with --attributes none)
+    #[arg(long)]
+    all_files: bool,
     /// Record verbose debug events (skips, deferrals, worker probes) in the in-DB runtime_logs table
     #[arg(long)]
     debug: bool,
@@ -160,7 +458,11 @@ fn media(p: &Path) -> Option<&'static str> {
 
 fn stamp(p: &Path) -> Result<String> {
     let m = p.symlink_metadata()?;
-    ensure!(m.is_file(), "source changed during scan");
+    let ft = m.file_type();
+    ensure!(
+        !ft.is_symlink() && ft.is_file(),
+        "non_regular_file: source changed or is not a regular file"
+    );
     Ok(format!(
         "{}:{}:{}:{}:{}:{}:{}",
         m.dev(),
@@ -181,11 +483,29 @@ fn identity(root: &Path) -> Result<String> {
 fn digest(path: &Path) -> Result<String> {
     let mut f = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
+    ensure!(
+        f.metadata()?.file_type().is_file(),
+        "non_regular_file: refusing non-regular file"
+    );
     let mut hash = Sha256::new();
     io::copy(&mut f, &mut hash)?;
     Ok(format!("{:x}", hash.finalize()))
+}
+
+fn classify_file_io_err(e: &anyhow::Error) -> String {
+    let msg = e.to_string();
+    if msg.contains("non_regular_file") {
+        return "non_regular_file".to_string();
+    }
+    if let Some(ioe) = e.downcast_ref::<io::Error>() {
+        if ioe.kind() == io::ErrorKind::NotFound || ioe.raw_os_error() == Some(libc::ENOENT) {
+            return "file_vanished_enoent".to_string();
+        }
+        return format!("file_unreadable_{:?}", ioe.kind()).to_lowercase();
+    }
+    "file_unreadable".to_string()
 }
 
 pub fn parse_min_size(raw: &str) -> Result<u64> {
@@ -592,87 +912,17 @@ pub fn index(
         "invalid source alias"
     );
 
-    let is_partial =
+    let include_all_files = plan.sha_only || opts.all_files;
+    let base_partial =
         min_size_bytes.is_some() || opts.max_files.is_some() || opts.no_prune || file_mode;
     let device = identity(&root)?;
-    let mut counts = json!({
-        "visited": 0,
-        "supported": 0,
-        "excluded": 0,
-        "unsupported": 0,
-        "indexed": 0,
-        "unchanged": 0,
-        "duplicate": 0,
-        "failed": 0
-    });
-    let mut filtered_out: i64 = 0;
-    let mut paths: Vec<(PathBuf, &'static str, u64)> = Vec::new();
-
-    if file_mode {
-        for fc in deduped_files {
-            inc(&mut counts, "visited");
-            if let Some(kind) = media(&fc) {
-                let sz = fc.metadata()?.len();
-                inc(&mut counts, "supported");
-                if min_size_bytes.is_some_and(|m| sz < m) {
-                    filtered_out += 1;
-                } else {
-                    paths.push((fc, kind, sz));
-                }
-            } else {
-                inc(&mut counts, "unsupported");
-            }
-        }
+    let root_str = root.to_str().context("non-UTF8 root")?.to_string();
+    let run_id = new_run_id();
+    let storage_label = if storage_mode == storage::StorageMode::Staged {
+        "staged"
     } else {
-        let mut walker = WalkDir::new(&root)
-            .min_depth(1)
-            .sort_by_file_name()
-            .into_iter();
-        while let Some(entry) = walker.next() {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy();
-            let ty = entry.file_type();
-            if (opts.allow_home_in_root && entry.path() == home)
-                || name.starts_with('.')
-                || name.to_lowercase().ends_with(".photoslibrary")
-                || ty.is_symlink()
-            {
-                if ty.is_dir() {
-                    walker.skip_current_dir();
-                }
-                inc(&mut counts, "excluded");
-                continue;
-            }
-            if ty.is_dir() {
-                continue;
-            }
-            inc(&mut counts, "visited");
-            if let Some(kind) = media(entry.path()).filter(|_| ty.is_file()) {
-                let sz = entry.metadata()?.len();
-                inc(&mut counts, "supported");
-                if min_size_bytes.is_some_and(|m| sz < m) {
-                    filtered_out += 1;
-                } else {
-                    paths.push((entry.into_path(), kind, sz));
-                }
-            } else {
-                inc(&mut counts, "unsupported");
-            }
-        }
-    }
-
-    match opts.sort {
-        SortOrder::Name => {
-            paths.sort_by(|a, b| a.0.cmp(&b.0));
-        }
-        SortOrder::SizeDesc => {
-            paths.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-        }
-        SortOrder::SizeAsc => {
-            paths.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
-        }
-    }
-
+        "local"
+    };
     let attr_spec_list = plan.spec_summary();
     let attr_list: Vec<String> = if plan.sha_only {
         Vec::new()
@@ -683,6 +933,238 @@ pub fn index(
         }
         s.into_iter().collect()
     };
+
+    // For live runs, open DB/lock/staged session BEFORE walking so walk_progress and walk_error stream live.
+    let mut warnings: Vec<&'static str> = Vec::new();
+    let mut _local_lock = None;
+    let mut staged_session = None;
+    let mut conn_opt: Option<Connection> = None;
+    if !opts.dry_run {
+        let db_dir = if storage_mode == storage::StorageMode::Staged {
+            let work_dir = storage::resolve_work_dir(home, work_dir_opt, Some(&root))?;
+            let sess = storage::prepare_staged_write(home, &work_dir)?;
+            if sess.non_0700_warning {
+                warnings.push("shared_home_non_0700_rely_on_share_acls");
+            }
+            let dir = sess.work_dir.clone();
+            staged_session = Some(sess);
+            dir
+        } else {
+            fs::create_dir_all(home)?;
+            let md = home.metadata()?;
+            ensure!(
+                md.mode() & 0o077 == 0 && md.uid() == unsafe { libc::geteuid() },
+                "private home must be owner-only (0700)"
+            );
+            let lock = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(home.join("writer.lock"))?;
+            lock.try_lock_exclusive()
+                .context("indexer already active")?;
+            _local_lock = Some(lock);
+            home.to_path_buf()
+        };
+        let mut c = open(&db_dir, true)?;
+        for row in c
+            .prepare("SELECT alias,root,device FROM sources")?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+        {
+            let (name, other, dev) = row?;
+            if name == alias {
+                ensure!(
+                    other == root_str && dev == device,
+                    "source identity changed"
+                );
+            } else {
+                separate(&root, Path::new(&other))?;
+            }
+        }
+        let tx = c.transaction()?;
+        log_event(
+            &tx,
+            &run_id,
+            "info",
+            "start",
+            Some(&alias),
+            None,
+            None,
+            "index run started",
+            Some(json!({
+                "storage": storage_label,
+                "partial": base_partial,
+                "sha_only": plan.sha_only,
+                "include_all_files": include_all_files,
+                "debug": opts.debug,
+                "sort": opts.sort.as_str(),
+                "min_size_bytes": min_size_bytes,
+                "max_files": opts.max_files,
+                "attributes_spec": attr_spec_list
+            })),
+        )?;
+        if warnings.contains(&"shared_home_non_0700_rely_on_share_acls") {
+            log_event(
+                &tx,
+                &run_id,
+                "warn",
+                "storage",
+                Some(&alias),
+                None,
+                None,
+                "shared_home_non_0700_rely_on_share_acls",
+                Some(json!({"storage": storage_label})),
+            )?;
+        }
+        tx.commit()?;
+        conn_opt = Some(c);
+    }
+
+    let retry_delays: [Duration; 2] = WALK_RETRY_DELAYS_MS.map(Duration::from_millis);
+    let mut walk_res = if file_mode {
+        let mut wr = WalkResult {
+            paths: Vec::new(),
+            visited: 0,
+            supported: 0,
+            excluded: 0,
+            unsupported: 0,
+            filtered_out: 0,
+            other_files: 0,
+            walk_errors: 0,
+            retried_recoveries: 0,
+            enumeration_errors: Vec::new(),
+        };
+        for fc in deduped_files {
+            wr.visited += 1;
+            if let Some(kind) = classify_file(&fc, include_all_files) {
+                let sz = fc.metadata()?.len();
+                wr.supported += 1;
+                if kind == "other" {
+                    wr.other_files += 1;
+                }
+                if min_size_bytes.is_some_and(|m| sz < m) {
+                    wr.filtered_out += 1;
+                } else {
+                    wr.paths.push((fc, kind, sz));
+                }
+            } else {
+                wr.unsupported += 1;
+            }
+        }
+        wr
+    } else {
+        let mut logged_walk_errs = 0usize;
+        let mut on_error = |ee: &EnumerationError| {
+            if let Some(c) = conn_opt.as_ref() {
+                if logged_walk_errs < MAX_ENUM_ERRORS {
+                    logged_walk_errs += 1;
+                    let _ = log_event(
+                        c,
+                        &run_id,
+                        "warn",
+                        "walk_error",
+                        Some(&alias),
+                        Some(&ee.path),
+                        None,
+                        "enumeration entry unreadable; skipped",
+                        Some(json!({
+                            "stage": ee.stage,
+                            "error_kind": ee.error_kind,
+                            "os_error": ee.os_error,
+                            "attempts": ee.attempts
+                        })),
+                    );
+                }
+            }
+        };
+        let mut on_progress = |visited: i64, selected: usize, walk_errors: i64| {
+            if let Some(c) = conn_opt.as_ref() {
+                let _ = log_event(
+                    c,
+                    &run_id,
+                    "info",
+                    "walk_progress",
+                    Some(&alias),
+                    None,
+                    None,
+                    "enumeration in progress",
+                    Some(json!({
+                        "visited": visited,
+                        "selected": selected,
+                        "walk_errors": walk_errors
+                    })),
+                );
+            }
+        };
+        walk_tree_resilient(
+            &RealFs,
+            &root,
+            home,
+            opts.allow_home_in_root,
+            include_all_files,
+            min_size_bytes,
+            &retry_delays,
+            &mut on_error,
+            &mut on_progress,
+        )?
+    };
+
+    let enumeration_complete = walk_res.walk_errors == 0;
+    let mut is_partial = base_partial || !enumeration_complete;
+    if !enumeration_complete {
+        warnings.push("incomplete_enumeration");
+        if opts.max_files.is_some() || opts.sort != SortOrder::Name {
+            warnings.push("selection_not_globally_complete");
+        }
+    }
+    let selection_scope = if enumeration_complete {
+        "complete_tree"
+    } else {
+        "partial_readable_subtrees_only"
+    };
+
+    let mut counts = json!({
+        "visited": walk_res.visited,
+        "supported": walk_res.supported,
+        "excluded": walk_res.excluded,
+        "unsupported": walk_res.unsupported,
+        "indexed": 0,
+        "unchanged": 0,
+        "duplicate": 0,
+        "failed": 0
+    });
+    if walk_res.walk_errors > 0 {
+        counts["walk_errors"] = json!(walk_res.walk_errors);
+    }
+    if walk_res.other_files > 0 {
+        counts["other_files"] = json!(walk_res.other_files);
+    }
+    let filtered_out = walk_res.filtered_out;
+
+    match opts.sort {
+        SortOrder::Name => {
+            walk_res.paths.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        SortOrder::SizeDesc => {
+            walk_res
+                .paths
+                .sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        }
+        SortOrder::SizeAsc => {
+            walk_res
+                .paths
+                .sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+        }
+    }
+    let paths = walk_res.paths;
+
     if opts.dry_run {
         let selected_count = opts
             .max_files
@@ -716,81 +1198,45 @@ pub fn index(
                     })
             })
             .collect();
+        let code = if !enumeration_complete { 4 } else { 0 };
         return Ok((
             json!({
                 "dry_run": true,
                 "counts": counts,
                 "partial": is_partial,
                 "sha_only": plan.sha_only,
+                "include_all_files": include_all_files,
+                "enumeration_complete": enumeration_complete,
+                "enumeration_errors": walk_res.enumeration_errors,
+                "retried_recoveries": walk_res.retried_recoveries,
+                "selection_scope": selection_scope,
+                "warnings": warnings,
                 "sort": opts.sort.as_str(),
                 "min_size_bytes": min_size_bytes,
                 "max_files": opts.max_files,
                 "attributes": attr_list,
                 "attributes_spec": attr_spec_list,
-                "storage": if storage_mode == storage::StorageMode::Staged { "staged" } else { "local" },
+                "storage": storage_label,
                 "selected_preview": preview
             }),
-            0,
+            code,
         ));
     }
 
-    ensure!(
-        !paths.is_empty() || filtered_out > 0,
-        "empty or unavailable source, previous state preserved"
-    );
-
-    let mut warnings: Vec<&'static str> = Vec::new();
-    let mut _local_lock = None;
-    let mut staged_session = None;
-    let db_dir = if storage_mode == storage::StorageMode::Staged {
-        let work_dir = storage::resolve_work_dir(home, work_dir_opt, Some(&root))?;
-        let sess = storage::prepare_staged_write(home, &work_dir)?;
-        if sess.non_0700_warning {
-            warnings.push("shared_home_non_0700_rely_on_share_acls");
-        }
-        let dir = sess.work_dir.clone();
-        staged_session = Some(sess);
-        dir
-    } else {
-        fs::create_dir_all(home)?;
-        let md = home.metadata()?;
-        ensure!(
-            md.mode() & 0o077 == 0 && md.uid() == unsafe { libc::geteuid() },
-            "private home must be owner-only (0700)"
+    let mut c = conn_opt.unwrap();
+    if paths.is_empty() && filtered_out == 0 && walk_res.walk_errors == 0 {
+        let _ = log_event(
+            &c,
+            &run_id,
+            "warn",
+            "empty_source",
+            Some(&alias),
+            None,
+            None,
+            "empty or unavailable source, previous state preserved",
+            None,
         );
-        let lock = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(home.join("writer.lock"))?;
-        lock.try_lock_exclusive()
-            .context("indexer already active")?;
-        _local_lock = Some(lock);
-        home.to_path_buf()
-    };
-
-    let mut c = open(&db_dir, true)?;
-    let root_str = root.to_str().context("non-UTF8 root")?;
-    for row in c
-        .prepare("SELECT alias,root,device FROM sources")?
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?
-    {
-        let (name, other, dev) = row?;
-        if name == alias {
-            ensure!(
-                other == root_str && dev == device,
-                "source identity changed"
-            );
-        } else {
-            separate(&root, Path::new(&other))?;
-        }
+        bail!("empty or unavailable source, previous state preserved");
     }
 
     let policy = if plan.sha_only {
@@ -805,12 +1251,6 @@ pub fn index(
         )
     };
 
-    let run_id = new_run_id();
-    let storage_label = if storage_mode == storage::StorageMode::Staged {
-        "staged"
-    } else {
-        "local"
-    };
     let tx = c.transaction()?;
     tx.execute(
         "INSERT INTO sources(alias,root,device,running) VALUES(?,?,?,1) ON CONFLICT(alias) DO UPDATE SET running=1",
@@ -818,40 +1258,6 @@ pub fn index(
     )?;
     tx.execute("UPDATE revision SET n=n+1", [])?;
     let generation = scalar(&tx, "SELECT n FROM revision")?;
-    log_event(
-        &tx,
-        &run_id,
-        "info",
-        "start",
-        Some(&alias),
-        None,
-        None,
-        "index run started",
-        Some(json!({
-            "storage": storage_label,
-            "partial": is_partial,
-            "sha_only": plan.sha_only,
-            "debug": opts.debug,
-            "sort": opts.sort.as_str(),
-            "min_size_bytes": min_size_bytes,
-            "max_files": opts.max_files,
-            "attributes_spec": attr_spec_list,
-            "generation": generation
-        })),
-    )?;
-    if warnings.contains(&"shared_home_non_0700_rely_on_share_acls") {
-        log_event(
-            &tx,
-            &run_id,
-            "warn",
-            "storage",
-            Some(&alias),
-            None,
-            None,
-            "shared_home_non_0700_rely_on_share_acls",
-            Some(json!({"storage": storage_label})),
-        )?;
-    }
     log_event(
         &tx,
         &run_id,
@@ -867,9 +1273,31 @@ pub fn index(
             "excluded": counts["excluded"],
             "unsupported": counts["unsupported"],
             "filtered_out": filtered_out,
-            "selected": paths.len()
+            "selected": paths.len(),
+            "other_files": walk_res.other_files,
+            "include_all_files": include_all_files,
+            "enumeration_complete": enumeration_complete,
+            "walk_errors": walk_res.walk_errors,
+            "retried_recoveries": walk_res.retried_recoveries,
+            "generation": generation
         })),
     )?;
+    if !enumeration_complete {
+        log_event(
+            &tx,
+            &run_id,
+            "warn",
+            "incomplete_enumeration",
+            Some(&alias),
+            None,
+            None,
+            "one or more entries could not be enumerated; pruning disabled",
+            Some(json!({
+                "walk_errors": walk_res.walk_errors,
+                "selection_scope": selection_scope
+            })),
+        )?;
+    }
     tx.commit()?;
 
     let mut worker: Option<Worker> = None;
@@ -878,6 +1306,7 @@ pub fn index(
     let mut errors = vec![];
     let mut processed_new: u64 = 0;
     let mut deferred: i64 = 0;
+    let mut had_file_io_error = false;
     let now = storage::now_iso();
 
     for (path, kind, sz) in paths {
@@ -890,7 +1319,32 @@ pub fn index(
             .strip_prefix(&root)?
             .to_str()
             .context("non-UTF8 filename")?;
-        let signature = stamp(&path)?;
+        let signature = match stamp(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                let err_code = classify_file_io_err(&e);
+                had_file_io_error = true;
+                is_partial = true;
+                inc(&mut counts, "failed");
+                if errors.len() < MAX_ENUM_ERRORS {
+                    errors.push(json!({"path": rel, "reason": err_code}));
+                }
+                let _ = log_event(
+                    &c,
+                    &run_id,
+                    "error",
+                    "file_failed",
+                    Some(&alias),
+                    Some(rel),
+                    None,
+                    "file stat failed during processing",
+                    Some(
+                        json!({"reason": err_code, "stage": "pre_stat", "media": kind, "subtype": subtype}),
+                    ),
+                );
+                continue;
+            }
+        };
         let prev: Option<(String, Option<String>, Option<String>)> = c
             .query_row(
                 "SELECT stamp,error,hash FROM files WHERE alias=? AND path=? AND present=1",
@@ -979,7 +1433,32 @@ pub fn index(
         }
         processed_new += 1;
 
-        let hash = digest(&path)?;
+        let hash = match digest(&path) {
+            Ok(h) => h,
+            Err(e) => {
+                let err_code = classify_file_io_err(&e);
+                had_file_io_error = true;
+                is_partial = true;
+                inc(&mut counts, "failed");
+                if errors.len() < MAX_ENUM_ERRORS {
+                    errors.push(json!({"path": rel, "reason": err_code}));
+                }
+                let _ = log_event(
+                    &c,
+                    &run_id,
+                    "error",
+                    "file_failed",
+                    Some(&alias),
+                    Some(rel),
+                    None,
+                    "file hash failed during processing",
+                    Some(
+                        json!({"reason": err_code, "stage": "digest", "bytes": sz, "media": kind, "subtype": subtype}),
+                    ),
+                );
+                continue;
+            }
+        };
         let existing_asset: Option<String> = c
             .query_row("SELECT policy FROM assets WHERE hash=?", [&hash], |r| {
                 r.get(0)
@@ -1101,10 +1580,32 @@ pub fn index(
                 inc(&mut counts, "indexed")
             }
         }
-        ensure!(
-            signature == stamp(&path)?,
-            "source changed while reading, retry scan"
-        );
+        match stamp(&path) {
+            Ok(after_sig) if after_sig == signature => {}
+            _ => {
+                let err_code = "file_changed_during_read";
+                had_file_io_error = true;
+                is_partial = true;
+                inc(&mut counts, "failed");
+                if errors.len() < MAX_ENUM_ERRORS {
+                    errors.push(json!({"path": rel, "reason": err_code}));
+                }
+                let _ = log_event(
+                    &c,
+                    &run_id,
+                    "error",
+                    "file_failed",
+                    Some(&alias),
+                    Some(rel),
+                    Some(&hash),
+                    "file changed during read; skipped",
+                    Some(
+                        json!({"reason": err_code, "stage": "post_stat", "bytes": sz, "media": kind, "subtype": subtype}),
+                    ),
+                );
+                continue;
+            }
+        }
         let eff_policy = if needs_extract {
             format!(
                 "extract-2:{}:{}:{}",
@@ -1245,6 +1746,9 @@ pub fn index(
     }
 
     ensure!(device == identity(&root)?, "mount changed during scan");
+    if had_file_io_error {
+        is_partial = true;
+    }
     if is_partial {
         counts["filtered_out"] = json!(filtered_out);
         counts["deferred"] = json!(deferred);
@@ -1253,14 +1757,25 @@ pub fn index(
     let elapsed_ms = start.elapsed().as_millis();
     let tx = c.transaction()?;
     if !is_partial {
-        tx.execute(
-            "UPDATE files SET present=0 WHERE alias=? AND generation!=?",
-            params![alias, generation],
-        )?;
-        tx.execute(
-            "UPDATE observations SET status='historical' WHERE alias=? AND last_generation!=? AND status='current'",
-            params![alias, generation],
-        )?;
+        if include_all_files {
+            tx.execute(
+                "UPDATE files SET present=0 WHERE alias=? AND generation!=?",
+                params![alias, generation],
+            )?;
+            tx.execute(
+                "UPDATE observations SET status='historical' WHERE alias=? AND last_generation!=? AND status='current'",
+                params![alias, generation],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE files SET present=0 WHERE alias=? AND generation!=? AND (hash IS NULL OR hash NOT IN (SELECT hash FROM assets WHERE media='other'))",
+                params![alias, generation],
+            )?;
+            tx.execute(
+                "UPDATE observations SET status='historical' WHERE alias=? AND last_generation!=? AND status='current' AND hash NOT IN (SELECT hash FROM assets WHERE media='other')",
+                params![alias, generation],
+            )?;
+        }
         tx.execute(
             "UPDATE sources SET running=0,last_complete=datetime('now'),report=? WHERE alias=?",
             params![counts.to_string(), alias],
@@ -1292,7 +1807,12 @@ pub fn index(
             "counts": counts,
             "elapsed_ms": elapsed_ms,
             "partial": is_partial,
-            "sha_only": plan.sha_only
+            "sha_only": plan.sha_only,
+            "include_all_files": include_all_files,
+            "enumeration_complete": enumeration_complete,
+            "walk_errors": walk_res.walk_errors,
+            "retried_recoveries": walk_res.retried_recoveries,
+            "selection_scope": selection_scope
         })),
     )?;
     tx.execute("UPDATE revision SET n=n+1", [])?;
@@ -1303,7 +1823,12 @@ pub fn index(
         "counts": counts,
         "errors": errors,
         "elapsed_ms": elapsed_ms,
-        "policy": policy
+        "policy": policy,
+        "enumeration_complete": enumeration_complete,
+        "enumeration_errors": walk_res.enumeration_errors,
+        "retried_recoveries": walk_res.retried_recoveries,
+        "include_all_files": include_all_files,
+        "selection_scope": selection_scope
     });
     if let Some(sess) = staged_session {
         let manifest = storage::publish_staged_write(sess, c, &run_id, &alias)?;
@@ -1314,7 +1839,12 @@ pub fn index(
         out["attributes_spec"] = json!(attr_spec_list);
         out["sha_only"] = json!(plan.sha_only);
         out["partial"] = json!(is_partial);
-    } else if is_partial || opts.attributes.is_some() {
+    } else if is_partial
+        || opts.attributes.is_some()
+        || !warnings.is_empty()
+        || !enumeration_complete
+        || include_all_files
+    {
         out["storage"] = json!("local");
         out["attributes"] = json!(attr_list);
         out["attributes_spec"] = json!(attr_spec_list);
@@ -1325,7 +1855,11 @@ pub fn index(
         }
     }
 
-    let code = if counts["failed"] != 0 { 4 } else { 0 };
+    let code = if counts["failed"] != 0 || !enumeration_complete {
+        4
+    } else {
+        0
+    };
     Ok((out, code))
 }
 
@@ -1392,6 +1926,7 @@ mod tests {
             max_files: None,
             no_prune: false,
             allow_home_in_root: false,
+            all_files: false,
             debug: false,
             stride_ms: 5000,
         }
@@ -1440,5 +1975,138 @@ mod tests {
         let (gt_app, gt_na) = g.resolve_for("document", "txt");
         assert!(gt_app.contains("metadata") && gt_app.contains("native_text"));
         assert!(gt_na.contains("ocr") && gt_na.contains("visual_embed"));
+    }
+
+    #[test]
+    fn arbitrary_file_other_never_applicable() {
+        let g = parse_attribute_plan(&opts_with(
+            Some("metadata,native_text,ocr,visual_embed"),
+            false,
+            false,
+        ))
+        .unwrap();
+        let (app, na) = g.resolve_for("other", "other");
+        assert!(app.is_empty());
+        assert_eq!(na.len(), 4);
+        assert!(!is_applicable("metadata", "other", "other"));
+        assert_eq!(file_subtype(Path::new("archive.zip"), "other"), "other");
+        assert_eq!(classify_file(Path::new("blob"), true), Some("other"));
+        assert_eq!(classify_file(Path::new("blob"), false), None);
+    }
+
+    struct MockFs {
+        dirs: BTreeMap<PathBuf, Vec<RawEntry>>,
+        sizes: BTreeMap<PathBuf, u64>,
+        fail_remaining: std::cell::RefCell<BTreeMap<PathBuf, (u32, i32)>>,
+    }
+
+    impl TreeFs for MockFs {
+        fn read_dir(&self, dir: &Path) -> io::Result<Vec<RawEntry>> {
+            let mut fr = self.fail_remaining.borrow_mut();
+            if let Some((rem, code)) = fr.get_mut(dir) {
+                if *rem > 0 {
+                    *rem -= 1;
+                    return Err(io::Error::from_raw_os_error(*code));
+                }
+            }
+            Ok(self.dirs.get(dir).cloned().unwrap_or_default())
+        }
+        fn file_len(&self, path: &Path) -> io::Result<Option<u64>> {
+            Ok(self.sizes.get(path).copied())
+        }
+    }
+
+    fn make_mock() -> MockFs {
+        let root = PathBuf::from("/mock");
+        let flacky = root.join("flaky_dir");
+        let big = root.join("big.bin");
+        let nested = flacky.join("nested.zip");
+        let mut dirs = BTreeMap::new();
+        dirs.insert(
+            root.clone(),
+            vec![
+                RawEntry {
+                    path: big.clone(),
+                    name: "big.bin".into(),
+                    kind: EntryKind::File,
+                },
+                RawEntry {
+                    path: flacky.clone(),
+                    name: "flaky_dir".into(),
+                    kind: EntryKind::Dir,
+                },
+            ],
+        );
+        dirs.insert(
+            flacky,
+            vec![RawEntry {
+                path: nested.clone(),
+                name: "nested.zip".into(),
+                kind: EntryKind::File,
+            }],
+        );
+        let mut sizes = BTreeMap::new();
+        sizes.insert(big, 2_000_000);
+        sizes.insert(nested, 5_000_000);
+        MockFs {
+            dirs,
+            sizes,
+            fail_remaining: std::cell::RefCell::new(BTreeMap::new()),
+        }
+    }
+
+    #[test]
+    fn mock_statted_dir_enoent_transient_recovers() {
+        let m = make_mock();
+        m.fail_remaining
+            .borrow_mut()
+            .insert(PathBuf::from("/mock/flaky_dir"), (2, libc::ENOENT));
+        let mut errs = 0;
+        let wr = walk_tree_resilient(
+            &m,
+            Path::new("/mock"),
+            Path::new("/state"),
+            false,
+            true,
+            Some(1_000_000),
+            &[Duration::ZERO, Duration::ZERO],
+            &mut |_| errs += 1,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(errs, 0);
+        assert_eq!(wr.walk_errors, 0);
+        assert_eq!(wr.retried_recoveries, 1);
+        assert_eq!(wr.paths.len(), 2);
+        assert_eq!(wr.other_files, 2);
+    }
+
+    #[test]
+    fn mock_statted_dir_enoent_persistent_reports_incomplete() {
+        let m = make_mock();
+        m.fail_remaining
+            .borrow_mut()
+            .insert(PathBuf::from("/mock/flaky_dir"), (5, libc::ENOENT));
+        let mut seen_errs = Vec::new();
+        let wr = walk_tree_resilient(
+            &m,
+            Path::new("/mock"),
+            Path::new("/state"),
+            false,
+            true,
+            Some(1_000_000),
+            &[Duration::ZERO, Duration::ZERO],
+            &mut |ee| seen_errs.push(ee.clone()),
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(wr.walk_errors, 1);
+        assert_eq!(wr.enumeration_errors.len(), 1);
+        assert_eq!(wr.enumeration_errors[0].path, "flaky_dir");
+        assert_eq!(wr.enumeration_errors[0].stage, "read_dir");
+        assert_eq!(wr.enumeration_errors[0].os_error, Some(libc::ENOENT));
+        assert_eq!(wr.enumeration_errors[0].attempts, 3);
+        assert_eq!(seen_errs.len(), 1);
+        assert_eq!(wr.paths.len(), 1);
     }
 }

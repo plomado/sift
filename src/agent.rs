@@ -27,11 +27,13 @@ INDEX (explicit folder or --file; safe to resume; partial scans never prune)
   sift --home <STATE> index --source <ALIAS> --file <PATH> [--file <PATH>...] [--root <DIR>] --no-prune
   Staged snapshot (single-writer DELETE-mode SQLite, local 0700 work dir, zero WAL/SHM on share):
   sift --home <SHARE_DIR> --storage staged --work-dir <LOCAL_0700> index --source <ALIAS> --root <DIR> --allow-home-in-root --min-size 1M --sort size-desc --max-files 5 --attributes none
-  SHA-only: --attributes none (exclusive; skips Python worker completely; never downgrades enriched SHAs)
-  Implemented (type-aware): metadata (all), native_text (docs), ocr (photo/video/pdf), visual_embed (photo/video)
+  SHA-only: --attributes none (exclusive; hashes arbitrary regular files as media="other"; skips Python worker completely; never downgrades enriched SHAs)
+  --all-files hashes arbitrary regular files alongside extracted media/docs; media-only scans never prune "other" rows
+  Implemented (type-aware): metadata (all media/docs), native_text (docs), ocr (photo/video/pdf), visual_embed (photo/video)
   Optional <type>:<attr> scopes: photo, video, document, pdf, docx, txt, md
   Planned/unsupported (exit 3): objects, summary_plain, summary_deep, transcript
   Logs live in one runtime_logs table inside catalog.sqlite3 (no file contents/EXIF/GPS/OCR/vectors; --live reads local staged work_dir during writes)
+  Exclusions: dotfiles/dotdirs, .photoslibrary, staged --home, symlinks, FIFOs/sockets/devices. Unreadable subtrees emit exit 4 + enumeration_complete:false and never prune unobserved entries.
 
 SEARCH (compact output saves tokens)
   sift --home <STATE> search --visual "Christmas tree" --fields id,media,date,score,path --limit 12
@@ -93,10 +95,13 @@ pub fn capabilities() -> Value {
             "specific_file_index": true,
             "selectable_attributes": true,
             "sha_only_mode": true,
+            "arbitrary_file_sha_only": true,
+            "resilient_enumeration": true,
             "scoped_attributes": true,
             "in_db_runtime_logs": true,
             "sha_observations": true
         },
+        "arbitrary_regular_files_media": "other",
         "attributes": {
             "none_mode": "none",
             "implemented": ingest::IMPLEMENTED_ATTRS,

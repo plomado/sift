@@ -675,6 +675,115 @@ def main():
         final_conc = json.loads(run_sift(binary, ["--home", str(conc_home), "logs", "--limit", "100"], env=sha_env).stdout)
         assert final_conc["total"] >= 12 and final_conc["source_db"] == "local_live"
 
+        # 17. Arbitrary regular-file SHA-only hashing (--attributes none and --all-files),
+        #     exclusions (symlink, FIFO), size-desc across media + other, and media-only prune preservation.
+        arb_src = base / "arb_src"
+        arb_src.mkdir()
+        arb_home = base / "arb_home"
+        arb_home.mkdir(mode=0o700)
+        (arb_src / "archive.zip").write_bytes(b"Z" * 1_400_000)
+        (arb_src / "design.psd").write_bytes(b"P" * 1_200_000)
+        (arb_src / "blob.bin").write_bytes(b"B" * 1_100_000)
+        (arb_src / "noextfile").write_bytes(b"B" * 1_100_000)  # duplicate of blob.bin
+        (arb_src / "empty.dat").write_bytes(b"")
+        (arb_src / "note.txt").write_text("Small text file for mixed --all-files test.\n")
+        (arb_src / "link_to_zip.zip").symlink_to(arb_src / "archive.zip")
+        os.mkfifo(arb_src / "named_pipe")
+
+        r_arb_dry = run_sift(
+            binary,
+            ["--home", str(arb_home), "index", "--source", "arb", "--root", str(arb_src), "--min-size", "1M", "--sort", "size-desc", "--attributes", "none", "--dry-run"],
+            env=sha_env,
+        )
+        assert r_arb_dry.returncode == 0, r_arb_dry.stderr
+        arb_dry = json.loads(r_arb_dry.stdout)
+        assert arb_dry["include_all_files"] is True and arb_dry["enumeration_complete"] is True
+        assert arb_dry["selection_scope"] == "complete_tree"
+        assert [p["path"] for p in arb_dry["selected_preview"]] == ["archive.zip", "design.psd", "blob.bin", "noextfile"], arb_dry["selected_preview"]
+        assert all(p["media"] == "other" for p in arb_dry["selected_preview"])
+
+        # Full SHA-only run (must NOT hang on FIFO or follow symlink).
+        r_arb = run_sift(
+            binary,
+            ["--home", str(arb_home), "index", "--source", "arb", "--root", str(arb_src), "--attributes", "none", "--debug"],
+            env=sha_env,
+        )
+        assert r_arb.returncode == 0, r_arb.stderr
+        arb_res = json.loads(r_arb.stdout)
+        assert arb_res["counts"]["other_files"] == 5 and arb_res["counts"]["duplicate"] == 1 and arb_res["counts"]["excluded"] >= 2, arb_res
+        arb_stats = json.loads(run_sift(binary, ["--home", str(arb_home), "stats"], env=sha_env).stdout)
+        assert arb_stats["by_media"]["other"] == 4, arb_stats  # 5 files, 2 share same SHA
+        arb_dups = json.loads(run_sift(binary, ["--home", str(arb_home), "duplicates"], env=sha_env).stdout)
+        assert len(arb_dups["groups"]) == 1
+
+        # Later media-only full scan must NOT prune media='other' files.
+        r_mo = run_sift(
+            binary,
+            ["--home", str(arb_home), "index", "--source", "arb", "--root", str(arb_src), "--attributes", "native_text"],
+            env=env,
+        )
+        assert r_mo.returncode == 0, r_mo.stderr
+        with sqlite3.connect(arb_home / "catalog.sqlite3") as con:
+            other_present = con.execute(
+                "SELECT count(*) FROM files f JOIN assets a ON a.hash=f.hash WHERE a.media='other' AND f.present=1"
+            ).fetchone()[0]
+            assert other_present == 5, f"media-only scan pruned other files: {other_present}"
+            other_hist = con.execute(
+                "SELECT count(*) FROM observations o JOIN assets a ON a.hash=o.hash WHERE a.media='other' AND o.status='historical'"
+            ).fetchone()[0]
+            assert other_hist == 0, f"media-only scan marked other obs historical: {other_hist}"
+
+        # 18. Unreadable subdirectory (chmod 0o000): exit 4, incomplete_enumeration,
+        #     selection_not_globally_complete, live walk_error log, and ZERO pruning of prior entries.
+        unr_src = base / "unr_src"
+        unr_sub = unr_src / "locked_sub"
+        unr_sub.mkdir(parents=True)
+        unr_home = base / "unr_home"
+        unr_home.mkdir(mode=0o700)
+        (unr_src / "visible.bin").write_bytes(b"V" * 1_100_000)
+        (unr_sub / "hidden_inside.bin").write_bytes(b"H" * 2_000_000)
+
+        r_pre = run_sift(
+            binary,
+            ["--home", str(unr_home), "index", "--source", "unr", "--root", str(unr_src), "--attributes", "none"],
+            env=sha_env,
+        )
+        assert r_pre.returncode == 0, r_pre.stderr
+        hidden_sha = hashlib.sha256((unr_sub / "hidden_inside.bin").read_bytes()).hexdigest()
+
+        try:
+            unr_sub.chmod(0o000)
+            # Only enforce chmod test if not running as root.
+            if not os.access(unr_sub, os.R_OK):
+                r_udry = run_sift(
+                    binary,
+                    ["--home", str(unr_home), "index", "--source", "unr", "--root", str(unr_src), "--min-size", "1M", "--sort", "size-desc", "--max-files", "5", "--attributes", "none", "--dry-run"],
+                    env=sha_env,
+                )
+                assert r_udry.returncode == 4, (r_udry.returncode, r_udry.stdout, r_udry.stderr)
+                ud = json.loads(r_udry.stdout)
+                assert ud["enumeration_complete"] is False and ud["counts"]["walk_errors"] == 1, ud
+                assert ud["selection_scope"] == "partial_readable_subtrees_only", ud
+                assert "incomplete_enumeration" in ud["warnings"] and "selection_not_globally_complete" in ud["warnings"], ud
+
+                r_ulive = run_sift(
+                    binary,
+                    ["--home", str(unr_home), "index", "--source", "unr", "--root", str(unr_src), "--attributes", "none", "--debug"],
+                    env=sha_env,
+                )
+                assert r_ulive.returncode == 4, (r_ulive.returncode, r_ulive.stdout, r_ulive.stderr)
+                ul = json.loads(r_ulive.stdout)
+                assert ul["enumeration_complete"] is False and ul["partial"] is True, ul
+                u_st = json.loads(run_sift(binary, ["--home", str(unr_home), "status"], env=sha_env).stdout)
+                assert u_st["coverage"] == "partial", u_st
+                u_asset = json.loads(run_sift(binary, ["--home", str(unr_home), "asset", hidden_sha], env=sha_env).stdout)
+                assert any(l["path"] == "locked_sub/hidden_inside.bin" for l in u_asset["locations"]["current"]), u_asset
+                u_logs = json.loads(run_sift(binary, ["--home", str(unr_home), "logs", "--run-id", ul["run_id"], "--limit", "100"], env=sha_env).stdout)
+                stages = {e["stage"] for e in u_logs["entries"]}
+                assert "walk_error" in stages and "incomplete_enumeration" in stages, stages
+        finally:
+            unr_sub.chmod(0o755)
+
     print(f"Passed staged_partial.py (models={models_available})")
 
 

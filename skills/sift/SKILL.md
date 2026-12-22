@@ -47,10 +47,12 @@ sift --home <SHARE_SUBDIR> --storage staged --work-dir <LOCAL_0700> index --sour
 sift --home <SHARE_SUBDIR> --work-dir <LOCAL_0700> logs --live --level info --limit 100
 ```
 
-- **SHA-only mode:** `--attributes none` (exclusive; zero Python worker startup; never downgrades enriched SHAs).
-- **Implemented attributes (offline, file-type-aware):** `metadata` (all), `native_text` (`pdf`/`docx`/`txt`/`md`), `ocr` (`photo`/`video`/`pdf`), `visual_embed` (`photo`/`video`). Optional `<type>:<attr>` scopes: `photo`, `video`, `document`, `pdf`, `docx`, `txt`, `md`.
-- **In-DB runtime logs:** All progress/debug logs live in one `runtime_logs` table inside `catalog.sqlite3` (no separate log file; zero file-content/EXIF/GPS/OCR/vector logging). Pass `--debug` on `index` for skips, deferrals, and worker probes.
-- **Planned / unsupported (exit 3, `ATTRIBUTE_UNSUPPORTED`):** `objects`, `summary_plain`, `summary_deep`, `transcript`
+- **SHA-only & arbitrary files:** `--attributes none` (exclusive; no Python worker; hashes arbitrary regular files as `media: "other"` via `O_NOFOLLOW | O_NONBLOCK`; never downgrades enriched SHAs). `--all-files` adds arbitrary regular files to mixed runs; media-only scans keep `"other"` rows.
+- **Exclusions & sizes:** Skips dotfiles, `.photoslibrary`, staged `--home`, symlinks, FIFOs/sockets/devices. `--min-size` uses `st_size` (`1M`/`1MiB`=1,048,576 `>=`; `1MB`=1,000,000).
+- **Resilient walk:** Retries transient `ENOENT`/`ESTALE`/`EINTR`/`EAGAIN` (2x); unreadable subtrees/files log `walk_error`/`file_failed`, set `enumeration_complete: false`, exit `4`, keep `coverage: "partial"`, and never prune.
+- **Attributes:** `metadata` (all media/docs), `native_text` (`pdf`/`docx`/`txt`/`md`), `ocr` (`photo`/`video`/`pdf`), `visual_embed` (`photo`/`video`); `<type>:<attr>` scopes supported.
+- **Logs:** One `runtime_logs` table inside `catalog.sqlite3` (no separate file; no content/EXIF/GPS/OCR/vectors). `--debug` adds skips/deferrals/probes.
+- **Unsupported (exit 3, `ATTRIBUTE_UNSUPPORTED`):** `objects`, `summary_plain`, `summary_deep`, `transcript`.
 
 ## Token-efficient search & SHA inspection
 
