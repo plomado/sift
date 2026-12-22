@@ -1,6 +1,6 @@
 # 0.1 verification · Forge
 
-Local Linux developer preview. CPU only, four exposed virtual CPUs, approximately 8 GiB RAM. Measured on a small generated test set. These are smoke and regression checks. Real photos, messy documents and network storage have not been evaluated.
+Local Linux developer preview. CPU only, four exposed virtual CPUs, approximately 8 GiB RAM. Measured on a small generated test set. These are smoke and regression checks. For a later run on real public inputs, see [the macOS evaluation](public100.md). Neither run evaluates personal collections or network storage.
 
 ## Recorded end-to-end run
 

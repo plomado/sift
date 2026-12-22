@@ -2,7 +2,7 @@
 
 **Find the right file, page, or second of footage.** Sift is a local developer preview for photos, video, and documents. Its first client is a command-line tool. A read-only HTTP API exposes the same queries to other applications.
 
-**0.1 · Tested on Linux.** [Build and run the synthetic demo](docs/setup.md) · [Measured results and limitations](docs/verification.md). The Rust CLI embeds a Python worker for local media extraction and compact visual encoding. Use trusted inputs only. Examples assume an initialized environment.
+**0.1 · Apple Silicon and Linux developer preview.** [Mac setup and private test](docs/mac.md) · [100 public files on macOS](docs/public100.md) · [Build and run the synthetic demo](docs/setup.md) · [Measured results and limitations](docs/verification.md). The Rust CLI embeds a Python worker for local media extraction and compact visual encoding. Use trusted inputs only. Examples assume an initialized environment.
 
 ```sh
 sift index --source archive --root "$WORK/samples" --ocr --embed

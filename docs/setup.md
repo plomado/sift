@@ -1,6 +1,6 @@
 # Sift 0.1 · local developer preview
 
-Tested on Linux x86-64 with Rust 1.100.1, Python 3.12 and English Tesseract 5.3.4. The executable uses Unix APIs. No macOS, Windows, package signing or installer validation yet. Use only trusted test inputs. The subprocess is a parser boundary, **not a sandbox**.
+Tested on Linux x86-64 with Rust 1.100.1, Python 3.12 and English Tesseract 5.3.4. The executable uses Unix APIs. For the native Apple Silicon build, see [Mac setup](mac.md). Windows and installer validation are outstanding. Use only trusted test inputs. The subprocess is a parser boundary, **not a sandbox**.
 
 ## Build
 
