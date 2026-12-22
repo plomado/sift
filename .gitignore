@@ -1,0 +1,27 @@
+# Source only. Private catalogs, test media and models belong outside Git.
+.venv/
+build/
+dist/
+*.egg-info/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.py[cod]
+*.sqlite*
+*.db*
+*.onnx
+*.safetensors
+.env*
+*.log
+.DS_Store
+data/
+cache/
+models/
+exports/
+*.pdf
+*.docx
+*.png
+*.jpg
+*.heic
+*.mov
+*.mp4
