@@ -104,6 +104,8 @@
         "--max-files <1..1000000>",
         "--no-prune",
         "--allow-home-in-root",
+        "--subdir <DIR> (repeatable)",
+        "--exclude <NAME_OR_REL_PATH> (repeatable)",
         "--all-files",
         "--debug",
         "--stride-ms <100..3600000>"

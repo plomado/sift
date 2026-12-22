@@ -422,8 +422,10 @@ struct WalkResult {
 fn walk_tree_resilient(
     fs_impl: &dyn TreeFs,
     root: &Path,
+    start_dirs: &[PathBuf],
     home: &Path,
     allow_home_in_root: bool,
+    excludes: &BTreeSet<String>,
     include_all_files: bool,
     min_size_bytes: Option<u64>,
     retry_delays: &[Duration],
@@ -450,11 +452,10 @@ fn walk_tree_resilient(
     let mut last_progress = Instant::now();
     let mut last_progress_seen: i64 = 0;
 
-    let queue_state = (
-        Mutex::new((VecDeque::from([root.to_path_buf()]), false)),
-        Condvar::new(),
-    );
-    let mut in_flight: usize = 1;
+    let full_root_walk = start_dirs.len() == 1 && start_dirs[0] == root;
+    let initial_queue: VecDeque<PathBuf> = start_dirs.iter().cloned().collect();
+    let mut in_flight: usize = initial_queue.len();
+    let queue_state = (Mutex::new((initial_queue, false)), Condvar::new());
     let mut root_err: Option<anyhow::Error> = None;
 
     std::thread::scope(|scope| {
@@ -487,11 +488,11 @@ fn walk_tree_resilient(
                 break;
             };
             in_flight -= 1;
-            let is_root = dir == root;
+            let is_fatal_root = full_root_walk && dir == root;
             let (batch, attempts) = match outcome {
                 Ok(v) => v,
                 Err((e, attempts)) => {
-                    if is_root {
+                    if is_fatal_root {
                         root_err = Some(anyhow::anyhow!(
                             "source root unreadable: {} ({:?}, os_error={:?}, attempts={attempts})",
                             root.display(),
@@ -570,9 +571,20 @@ fn walk_tree_resilient(
                     last_progress_seen = seen_total;
                 }
                 let name_lossy = ent.name.to_string_lossy();
+                let rel_match = if !excludes.is_empty() {
+                    ent.path
+                        .strip_prefix(root)
+                        .ok()
+                        .and_then(|p| p.to_str())
+                        .is_some_and(|rel| excludes.contains(rel))
+                } else {
+                    false
+                };
                 if (allow_home_in_root && ent.path == home)
                     || name_lossy.starts_with('.')
                     || name_lossy.to_lowercase().ends_with(".photoslibrary")
+                    || excludes.contains(name_lossy.as_ref())
+                    || rel_match
                     || matches!(ent.kind, EntryKind::Symlink | EntryKind::Other)
                 {
                     res.excluded += 1;
@@ -792,6 +804,12 @@ pub struct Index {
     /// Allow --home to be a dedicated proper subdirectory strictly inside --root (requires --storage staged)
     #[arg(long)]
     allow_home_in_root: bool,
+    /// Subdirectory inside --root to traverse (repeatable; sets partial non-pruning scan)
+    #[arg(long = "subdir")]
+    subdirs: Vec<PathBuf>,
+    /// Entry name or root-relative path to exclude before stat/descend (repeatable; sets partial non-pruning scan)
+    #[arg(long = "exclude")]
+    excludes: Vec<String>,
     /// Include arbitrary regular files (classified as media="other") for SHA+location-only hashing (automatic with --attributes none)
     #[arg(long)]
     all_files: bool,
@@ -1268,8 +1286,75 @@ pub fn index(
     );
 
     let include_all_files = plan.sha_only || opts.all_files;
-    let base_partial =
-        min_size_bytes.is_some() || opts.max_files.is_some() || opts.no_prune || file_mode;
+    ensure!(
+        opts.subdirs.is_empty() || !file_mode,
+        "invalid: cannot combine --subdir with --file"
+    );
+    let mut start_dirs: Vec<PathBuf> = Vec::new();
+    let mut subdir_labels: Vec<String> = Vec::new();
+    if !opts.subdirs.is_empty() {
+        let mut seen = BTreeSet::new();
+        for sd in &opts.subdirs {
+            let candidate = if sd.is_absolute() {
+                sd.clone()
+            } else {
+                root.join(sd)
+            };
+            let md = candidate
+                .symlink_metadata()
+                .with_context(|| format!("invalid: --subdir does not exist: {}", sd.display()))?;
+            ensure!(
+                !md.file_type().is_symlink() && md.file_type().is_dir(),
+                "invalid: --subdir must be an existing regular directory: {}",
+                sd.display()
+            );
+            let sc = candidate.canonicalize()?;
+            ensure!(
+                sc.starts_with(&root),
+                "invalid: --subdir {} is outside --root {}",
+                sd.display(),
+                root.display()
+            );
+            check_no_photoslibrary(&sc)?;
+            checkout_guard(&sc)?;
+            if opts.allow_home_in_root {
+                ensure!(
+                    !sc.starts_with(home),
+                    "invalid: --subdir cannot point inside catalog home"
+                );
+            }
+            if seen.insert(sc.clone()) {
+                let rel = sc
+                    .strip_prefix(&root)
+                    .ok()
+                    .and_then(|p| p.to_str())
+                    .context("invalid: non-UTF8 --subdir path")?
+                    .to_string();
+                subdir_labels.push(rel);
+                start_dirs.push(sc);
+            }
+        }
+    } else {
+        start_dirs.push(root.clone());
+    }
+    let start_dirs_is_full_root = start_dirs.len() == 1 && start_dirs[0] == root;
+    let mut exclude_set: BTreeSet<String> = BTreeSet::new();
+    for raw_ex in &opts.excludes {
+        let ex = raw_ex.trim().trim_matches('/');
+        ensure!(
+            !ex.is_empty() && !ex.contains('\0'),
+            "invalid: --exclude must be a non-empty name or relative path"
+        );
+        exclude_set.insert(ex.to_string());
+    }
+    let exclude_labels: Vec<String> = exclude_set.iter().cloned().collect();
+
+    let base_partial = min_size_bytes.is_some()
+        || opts.max_files.is_some()
+        || opts.no_prune
+        || file_mode
+        || !start_dirs_is_full_root
+        || !exclude_set.is_empty();
     let device = identity(&root)?;
     let root_str = root.to_str().context("non-UTF8 root")?.to_string();
     let run_id = new_run_id();
@@ -1362,6 +1447,8 @@ pub fn index(
                 "sort": opts.sort.as_str(),
                 "min_size_bytes": min_size_bytes,
                 "max_files": opts.max_files,
+                "subdirs": subdir_labels,
+                "excludes": exclude_labels,
                 "attributes_spec": attr_spec_list
             })),
         )?;
@@ -1466,8 +1553,10 @@ pub fn index(
         walk_tree_resilient(
             &RealFs,
             &root,
+            &start_dirs,
             home,
             opts.allow_home_in_root,
+            &exclude_set,
             include_all_files,
             min_size_bytes,
             &retry_delays,
@@ -1559,28 +1648,32 @@ pub fn index(
             })
             .collect();
         let code = if !enumeration_complete { 4 } else { 0 };
-        return Ok((
-            json!({
-                "dry_run": true,
-                "counts": counts,
-                "partial": is_partial,
-                "sha_only": plan.sha_only,
-                "include_all_files": include_all_files,
-                "enumeration_complete": enumeration_complete,
-                "enumeration_errors": walk_res.enumeration_errors,
-                "retried_recoveries": walk_res.retried_recoveries,
-                "selection_scope": selection_scope,
-                "warnings": warnings,
-                "sort": opts.sort.as_str(),
-                "min_size_bytes": min_size_bytes,
-                "max_files": opts.max_files,
-                "attributes": attr_list,
-                "attributes_spec": attr_spec_list,
-                "storage": storage_label,
-                "selected_preview": preview
-            }),
-            code,
-        ));
+        let mut dry_out = json!({
+            "dry_run": true,
+            "counts": counts,
+            "partial": is_partial,
+            "sha_only": plan.sha_only,
+            "include_all_files": include_all_files,
+            "enumeration_complete": enumeration_complete,
+            "enumeration_errors": walk_res.enumeration_errors,
+            "retried_recoveries": walk_res.retried_recoveries,
+            "selection_scope": selection_scope,
+            "warnings": warnings,
+            "sort": opts.sort.as_str(),
+            "min_size_bytes": min_size_bytes,
+            "max_files": opts.max_files,
+            "attributes": attr_list,
+            "attributes_spec": attr_spec_list,
+            "storage": storage_label,
+            "selected_preview": preview
+        });
+        if !subdir_labels.is_empty() {
+            dry_out["subdirs"] = json!(subdir_labels);
+        }
+        if !exclude_labels.is_empty() {
+            dry_out["excludes"] = json!(exclude_labels);
+        }
+        return Ok((dry_out, code));
     }
 
     let mut c = conn_opt.unwrap();
@@ -2194,6 +2287,12 @@ pub fn index(
         "include_all_files": include_all_files,
         "selection_scope": selection_scope
     });
+    if !subdir_labels.is_empty() {
+        out["subdirs"] = json!(subdir_labels);
+    }
+    if !exclude_labels.is_empty() {
+        out["excludes"] = json!(exclude_labels);
+    }
     if let Some(sess) = staged_session {
         let manifest = storage::publish_staged_write(sess, c, &run_id, &alias)?;
         out["storage"] = json!("staged");
@@ -2290,6 +2389,8 @@ mod tests {
             max_files: None,
             no_prune: false,
             allow_home_in_root: false,
+            subdirs: vec![],
+            excludes: vec![],
             all_files: false,
             debug: false,
             stride_ms: 5000,
@@ -2436,8 +2537,10 @@ mod tests {
         let wr = walk_tree_resilient(
             &m,
             Path::new("/mock"),
+            &[PathBuf::from("/mock")],
             Path::new("/state"),
             false,
+            &BTreeSet::new(),
             true,
             Some(1_000_000),
             &[Duration::ZERO, Duration::ZERO],
@@ -2463,8 +2566,10 @@ mod tests {
         let wr = walk_tree_resilient(
             &m,
             Path::new("/mock"),
+            &[PathBuf::from("/mock")],
             Path::new("/state"),
             false,
+            &BTreeSet::new(),
             true,
             Some(1_000_000),
             &[Duration::ZERO, Duration::ZERO],

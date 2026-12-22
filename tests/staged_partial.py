@@ -798,6 +798,51 @@ def main():
         finally:
             unr_sub.chmod(0o755)
 
+        # 19. Repeatable --subdir and --exclude: canonical root-relative paths, partial non-pruning, skipped entries.
+        sd_src = base / "sd_src"
+        (sd_src / "sub_a").mkdir(parents=True)
+        (sd_src / "sub_b").mkdir(parents=True)
+        (sd_src / "sub_a" / "skip_dir").mkdir(parents=True)
+        sd_home = base / "sd_home"
+        sd_home.mkdir(mode=0o700)
+        (sd_src / "sub_a" / "keep.bin").write_bytes(b"K" * 1_100_000)
+        (sd_src / "sub_a" / "skip_dir" / "ignored.bin").write_bytes(b"I" * 2_000_000)
+        (sd_src / "sub_b" / "sibling.bin").write_bytes(b"S" * 1_500_000)
+        sib_sha = hashlib.sha256((sd_src / "sub_b" / "sibling.bin").read_bytes()).hexdigest()
+
+        r_sd_init = run_sift(
+            binary,
+            ["--home", str(sd_home), "index", "--source", "sd", "--root", str(sd_src), "--attributes", "none"],
+            env=sha_env,
+        )
+        assert r_sd_init.returncode == 0, r_sd_init.stderr
+
+        r_sd_sub = run_sift(
+            binary,
+            [
+                "--home", str(sd_home), "index", "--source", "sd", "--root", str(sd_src),
+                "--subdir", "sub_a", "--exclude", "skip_dir", "--attributes", "none", "--debug",
+            ],
+            env=sha_env,
+        )
+        assert r_sd_sub.returncode == 0, r_sd_sub.stderr
+        sd_res = json.loads(r_sd_sub.stdout)
+        assert sd_res["partial"] is True and sd_res["counts"]["excluded"] >= 1, sd_res
+        assert sd_res["counts"]["unchanged"] == 1 and sd_res["counts"]["indexed"] == 0, sd_res
+        assert sd_res["subdirs"] == ["sub_a"] and sd_res["excludes"] == ["skip_dir"], sd_res
+        sib_asset = json.loads(run_sift(binary, ["--home", str(sd_home), "asset", sib_sha], env=sha_env).stdout)
+        assert any(l["path"] == "sub_b/sibling.bin" for l in sib_asset["locations"]["current"]), sib_asset
+        # Verify --subdir + --file is rejected with exit 2.
+        r_sd_bad = run_sift(
+            binary,
+            [
+                "--home", str(sd_home), "index", "--source", "sd", "--root", str(sd_src),
+                "--subdir", "sub_a", "--file", str(sd_src / "sub_a" / "keep.bin"), "--attributes", "none",
+            ],
+            env=sha_env,
+        )
+        assert r_sd_bad.returncode == 2 and json.loads(r_sd_bad.stderr)["code"] == "INVALID_ARGS"
+
     print(f"Passed staged_partial.py (models={models_available})")
 
 

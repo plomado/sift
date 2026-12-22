@@ -32,7 +32,7 @@ class StagedPartialContractTest(unittest.TestCase):
         self.assertIn("logs", cmds["batch"]["supported_ops"])
         self.assertEqual(cli["limits"]["max_log_limit"], 500)
         idx_args = " ".join(cmds["index"]["args"])
-        for flag in ("--file", "--attributes", "--min-size", "--sort", "--max-files", "--no-prune", "--allow-home-in-root", "--all-files", "--debug"):
+        for flag in ("--file", "--attributes", "--min-size", "--sort", "--max-files", "--no-prune", "--allow-home-in-root", "--subdir", "--exclude", "--all-files", "--debug"):
             self.assertIn(flag, idx_args)
         logs_args = " ".join(cmds["logs"]["args"])
         for flag in ("--run-id", "--level", "--after-id", "--limit", "--live"):

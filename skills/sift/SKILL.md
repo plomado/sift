@@ -35,8 +35,8 @@ sift --home <STATE> index --source <ALIAS> --root <DIR> --attributes none
 # Default local WAL catalog (0700 owner-only, disjoint from --root)
 sift --home <STATE> index --source <ALIAS> --root <DIR> [--attributes photo:visual_embed,pdf:ocr,txt:native_text]
 
-# Partial size-ordered dry-run and batch (leaves unscanned files present/current)
-sift --home <STATE> index --source <ALIAS> --root <DIR> --min-size 1M --sort size-desc --max-files 5 --attributes none --dry-run
+# Partial size-ordered dry-run and batch (leaves unscanned/excluded files present/current)
+sift --home <STATE> index --source <ALIAS> --root <DIR> [--subdir <DIR>...] [--exclude <NAME_OR_REL>...] --min-size 1M --sort size-desc --max-files 5 --attributes none --dry-run
 
 # Specific files (repeatable; enriches existing SHAs without losing prior attributes)
 sift --home <STATE> index --source <ALIAS> --root <DIR> --file <DIR>/a.jpg --attributes photo:ocr,photo:visual_embed

@@ -23,7 +23,7 @@ UNDERSTAND A CATALOG
 INDEX (explicit folder or --file; safe to resume; partial scans never prune)
   sift --home <STATE> index --source <ALIAS> --root <DIR> --attributes none [--debug]
   sift --home <STATE> index --source <ALIAS> --root <DIR> [--attributes photo:visual_embed,pdf:ocr,txt:native_text]
-  sift --home <STATE> index --source <ALIAS> --root <DIR> --min-size 1M --sort size-desc --max-files 5 --dry-run
+  sift --home <STATE> index --source <ALIAS> --root <DIR> [--subdir <DIR>...] [--exclude <NAME_OR_REL>...] --min-size 1M --sort size-desc --max-files 5 --dry-run
   sift --home <STATE> index --source <ALIAS> --file <PATH> [--file <PATH>...] [--root <DIR>] --no-prune
   Staged snapshot (single-writer DELETE-mode SQLite, local 0700 work dir, zero WAL/SHM on share):
   sift --home <SHARE_DIR> --storage staged --work-dir <LOCAL_0700> index --source <ALIAS> --root <DIR> --allow-home-in-root --min-size 1M --sort size-desc --max-files 5 --attributes none
