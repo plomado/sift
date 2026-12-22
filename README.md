@@ -1,0 +1,41 @@
+# Sift
+
+**Find the right file, page, or second of footage.** Sift is a planned local index for photos, video, and documents. Its first client is a command-line tool. A read-only HTTP API will expose the same queries to other applications.
+
+**Stage · Design and contracts.** No executable is shipped yet. Commands below illustrate the intended interface. All examples use fictional sources.
+
+```sh
+sift index --source archive --root /media/archive
+sift search --visual "Christmas morning" --year 2019
+sift search --media video --visual "opening presents"
+sift search --kind receipt --text "Northline" --json
+sift search --kind legal --text "automatic renewal"
+sift why hit_42
+sift nearby hit_42 --seconds 30
+sift serve
+```
+
+A receipt photographed on a phone is both a photo and a receipt. A scan of a lease can match the clause on page seven. A family movie can match at 80 seconds. Sift should keep those distinctions visible in every result.
+
+## Read in this order
+
+| Document | Decision it supports |
+| --- | --- |
+| [Product requirements](docs/requirements.md) | What to ship and what to defer |
+| [Architecture](docs/architecture.md) | Component boundaries, runtime layout and scaling |
+| [Data model and lifecycle](docs/data.md) | Identity, evidence, corrections, replay and removal |
+| [Extraction and ranking](docs/retrieval.md) | How to interpret pixels, text, dates and locations |
+| [CLI and HTTP](docs/interface.md) · [OpenAPI](contracts/openapi.json) | How programs use Sift |
+| [Verification plan](docs/acceptance.md) | Reproducible scenarios and performance gates |
+| [Build sequence](docs/roadmap.md) | Reviewable increments, dependencies and release decisions |
+| [Contributor boundaries](AGENTS.md) | What may enter this repository |
+
+## Operating principles
+
+1. Open originals read-only. Keep the catalog, model weights, private settings, caches, logs and exports outside the checkout.
+2. Use metadata, OCR, compact encoders and explicit rules. No generative model or hosted inference is needed. Models with 7 billion parameters or more are excluded.
+3. Return evidence with each hit. A guessed event, suggested document class and measured GPS coordinate mean different things.
+4. Index incrementally. Search existing records while another batch runs. A disconnected drive should leave a searchable catalog with honest availability indicators.
+5. Treat a future GUI, MCP adapter, or film editor as a client. Keep their business rules outside the index.
+
+The first evaluation uses generated media in disposable directories on Simular Forge. No personal collection is required to develop or test Sift.
