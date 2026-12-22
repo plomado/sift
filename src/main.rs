@@ -358,13 +358,18 @@ fn run_batch(c: &Connection, input: &str, worker: &mut Option<Worker>) -> Result
         }
         let truncated = !buf.ends_with(b"\n") && buf.len() > MAX_LINE_BYTES;
         if truncated {
-            // Drain the remainder of this oversized line without buffering it.
-            let mut sink = [0u8; 4096];
+            // Drain only through the end of this oversized line without discarding subsequent lines.
             loop {
-                let got = reader.read(&mut sink)?;
-                if got == 0 || sink[..got].contains(&b'\n') {
+                let avail = reader.fill_buf()?;
+                if avail.is_empty() {
                     break;
                 }
+                if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                    reader.consume(pos + 1);
+                    break;
+                }
+                let len = avail.len();
+                reader.consume(len);
             }
         }
         if line_no >= 500 {

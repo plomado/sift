@@ -322,13 +322,20 @@ def main():
             binary,
             ["--home", str(home), "batch", "--input", "-"],
             env=env,
-            stdin_text="\n".join(json.dumps(r) for r in reqs) + "\n" + ("x" * 17000) + "\n",
+            stdin_text=(
+                "\n".join(json.dumps(r) for r in reqs)
+                + "\n"
+                + ("x" * 17000)
+                + "\n"
+                + json.dumps({"id": "after_big", "op": "stats"})
+                + "\n"
+            ),
         )
         assert batch.returncode == 0, batch.stderr
         lines = [json.loads(line) for line in batch.stdout.strip().splitlines()]
         summary = lines[-1]
         assert summary["batch_complete"] is True
-        assert summary["processed"] == len(reqs) + 1
+        assert summary["processed"] == len(reqs) + 2
         assert summary["failed"] == 5
         by_id = {x["id"]: x for x in lines[:-1] if x.get("id") is not None}
         assert by_id["b1"]["ok"] is True and by_id["b1"]["result"]["assets"] == 4
@@ -337,6 +344,7 @@ def main():
         assert by_id["b4"]["ok"] is False and by_id["b4"]["code"] == "INVALID_ARGS"
         assert by_id["b_bad_fields"]["ok"] is False and by_id["b_bad_fields"]["code"] == "INVALID_ARGS"
         assert by_id["b_bad_limit"]["ok"] is False and by_id["b_bad_limit"]["code"] == "INVALID_ARGS"
+        assert by_id["after_big"]["ok"] is True and by_id["after_big"]["result"]["assets"] == 4
         if models_available:
             assert by_id["b5"]["ok"] is True and len(by_id["b5"]["result"]["results"]) == 2
 
