@@ -15,6 +15,11 @@ class StagedPartialContractTest(unittest.TestCase):
         self.assertIn("--storage", gflags)
         self.assertIn("--work-dir", gflags)
         self.assertEqual(cli["storage_modes"], ["local", "staged"])
+        self.assertEqual(cli["attributes"]["none_mode"], "none")
+        self.assertIn("photo", cli["attributes"]["scopes"])
+        self.assertIn("pdf", cli["attributes"]["scopes"])
+        self.assertEqual(cli["attributes"]["applicability"]["txt"], ["metadata", "native_text"])
+        self.assertIn("visual_embed", cli["attributes"]["applicability"]["photo"])
         self.assertIn("metadata", cli["attributes"]["implemented"])
         self.assertIn("ocr", cli["attributes"]["implemented"])
         self.assertIn("visual_embed", cli["attributes"]["implemented"])
@@ -22,9 +27,15 @@ class StagedPartialContractTest(unittest.TestCase):
             self.assertIn(u, cli["attributes"]["unsupported"])
         cmds = {c["name"]: c for c in cli["commands"]}
         self.assertIn("asset", cmds)
+        self.assertIn("logs", cmds)
+        self.assertIn("logs", cmds["batch"]["supported_ops"])
+        self.assertEqual(cli["limits"]["max_log_limit"], 500)
         idx_args = " ".join(cmds["index"]["args"])
-        for flag in ("--file", "--attributes", "--min-size", "--sort", "--max-files", "--no-prune", "--allow-home-in-root"):
+        for flag in ("--file", "--attributes", "--min-size", "--sort", "--max-files", "--no-prune", "--allow-home-in-root", "--debug"):
             self.assertIn(flag, idx_args)
+        logs_args = " ".join(cmds["logs"]["args"])
+        for flag in ("--run-id", "--level", "--after-id", "--limit", "--live"):
+            self.assertIn(flag, logs_args)
         codes = {c["code"] for c in errs["codes"]}
         for required in ("CATALOG_LOCKED", "CATALOG_CORRUPT", "ATTRIBUTE_UNSUPPORTED"):
             self.assertIn(required, codes)
@@ -33,7 +44,9 @@ class StagedPartialContractTest(unittest.TestCase):
         doc = (ROOT / "docs/interface.md").read_text(encoding="utf8")
         self.assertIn("PRAGMA journal_mode=DELETE", doc)
         self.assertIn("Single-writer only", doc)
-        self.assertIn("v1 → v2", doc)
+        self.assertIn("v1/v2 → v3", doc)
+        self.assertIn("runtime_logs", doc)
+        self.assertIn("staged_live_workdir", doc)
         self.assertIn("ATTRIBUTE_UNSUPPORTED", doc)
 
 

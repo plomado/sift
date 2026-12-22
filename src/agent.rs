@@ -17,16 +17,21 @@ DISCOVER (no catalog needed)
 UNDERSTAND A CATALOG
   sift status         Snapshot rev, source coverage, capabilities
   sift stats          Counts by media/kind/attribute, observations, vectors, dates, GPS
+  sift logs [--run-id ID] [--level debug|info|warn|error] [--after-id N] [--limit 100] [--live]
   sift duplicates     Identical active files grouped by SHA-256 asset_id
 
 INDEX (explicit folder or --file; safe to resume; partial scans never prune)
-  sift --home <STATE> index --source <ALIAS> --root <DIR> [--attributes metadata,native_text,ocr,visual_embed]
+  sift --home <STATE> index --source <ALIAS> --root <DIR> --attributes none [--debug]
+  sift --home <STATE> index --source <ALIAS> --root <DIR> [--attributes photo:visual_embed,pdf:ocr,txt:native_text]
   sift --home <STATE> index --source <ALIAS> --root <DIR> --min-size 1M --sort size-desc --max-files 5 --dry-run
   sift --home <STATE> index --source <ALIAS> --file <PATH> [--file <PATH>...] [--root <DIR>] --no-prune
   Staged snapshot (single-writer DELETE-mode SQLite, local 0700 work dir, zero WAL/SHM on share):
-  sift --home <SHARE_DIR> --storage staged --work-dir <LOCAL_0700> index --source <ALIAS> --root <DIR> --allow-home-in-root --min-size 1M --sort size-desc --max-files 5
-  Implemented attributes: metadata, native_text, ocr, visual_embed
+  sift --home <SHARE_DIR> --storage staged --work-dir <LOCAL_0700> index --source <ALIAS> --root <DIR> --allow-home-in-root --min-size 1M --sort size-desc --max-files 5 --attributes none
+  SHA-only: --attributes none (exclusive; skips Python worker completely; never downgrades enriched SHAs)
+  Implemented (type-aware): metadata (all), native_text (docs), ocr (photo/video/pdf), visual_embed (photo/video)
+  Optional <type>:<attr> scopes: photo, video, document, pdf, docx, txt, md
   Planned/unsupported (exit 3): objects, summary_plain, summary_deep, transcript
+  Logs live in one runtime_logs table inside catalog.sqlite3 (no file contents/EXIF/GPS/OCR/vectors; --live reads local staged work_dir during writes)
 
 SEARCH (compact output saves tokens)
   sift --home <STATE> search --visual "Christmas tree" --fields id,media,date,score,path --limit 12
@@ -87,11 +92,24 @@ pub fn capabilities() -> Value {
             "partial_size_index": true,
             "specific_file_index": true,
             "selectable_attributes": true,
+            "sha_only_mode": true,
+            "scoped_attributes": true,
+            "in_db_runtime_logs": true,
             "sha_observations": true
         },
         "attributes": {
+            "none_mode": "none",
             "implemented": ingest::IMPLEMENTED_ATTRS,
-            "unsupported": ingest::UNSUPPORTED_ATTRS
+            "unsupported": ingest::UNSUPPORTED_ATTRS,
+            "scopes": ingest::ATTR_SCOPES,
+            "applicability": {
+                "photo": ["metadata", "ocr", "visual_embed"],
+                "video": ["metadata", "ocr", "visual_embed"],
+                "pdf": ["metadata", "native_text", "ocr"],
+                "docx": ["metadata", "native_text"],
+                "txt": ["metadata", "native_text"],
+                "md": ["metadata", "native_text"]
+            }
         },
         "storage_modes": ["local", "staged"],
         "media": {
@@ -102,12 +120,13 @@ pub fn capabilities() -> Value {
         "kinds": ["receipt", "legal", "invoice", "unknown"],
         "commands": [
             "guide", "capabilities", "schema", "examples", "doctor",
-            "index", "status", "stats", "duplicates",
+            "index", "status", "stats", "logs", "duplicates",
             "search", "inspect", "asset", "why", "nearby", "similar",
             "contact-sheet", "batch", "serve"
         ],
         "limits": {
             "max_search_limit": 100,
+            "max_log_limit": 500,
             "max_contact_sheet_ids": 36,
             "max_contact_sheet_cols": 12,
             "min_contact_sheet_thumb": 64,
@@ -137,19 +156,21 @@ pub fn examples() -> Value {
                 ]
             },
             {
-                "name": "staged_share_5file_test",
+                "name": "staged_share_5file_sha_only_pilot",
                 "commands": [
-                    "sift --home <SHARE_SIFT_SUBDIR> --storage staged --work-dir <LOCAL_0700> index --source share --root <SHARE_ROOT> --allow-home-in-root --min-size 1M --sort size-desc --max-files 5 --attributes metadata,native_text,ocr --dry-run",
-                    "sift --home <SHARE_SIFT_SUBDIR> --storage staged --work-dir <LOCAL_0700> index --source share --root <SHARE_ROOT> --allow-home-in-root --min-size 1M --sort size-desc --max-files 5 --attributes metadata,native_text,ocr",
+                    "sift --home <SHARE_SIFT_SUBDIR> --storage staged --work-dir <LOCAL_0700> index --source share --root <SHARE_ROOT> --allow-home-in-root --min-size 1M --sort size-desc --max-files 5 --attributes none --debug --dry-run",
+                    "sift --home <SHARE_SIFT_SUBDIR> --storage staged --work-dir <LOCAL_0700> index --source share --root <SHARE_ROOT> --allow-home-in-root --min-size 1M --sort size-desc --max-files 5 --attributes none --debug",
+                    "sift --home <SHARE_SIFT_SUBDIR> --work-dir <LOCAL_0700> logs --live --level info --limit 50",
                     "sift --home <SHARE_SIFT_SUBDIR> --work-dir <LOCAL_0700> status",
                     "sift --home <SHARE_SIFT_SUBDIR> --work-dir <LOCAL_0700> asset <SHA256>"
                 ]
             },
             {
-                "name": "specific_files_and_attribute_enrichment",
+                "name": "specific_files_and_scoped_attribute_enrichment",
                 "commands": [
-                    "sift --home <STATE> index --source fam --root <DIR> --file <DIR>/a.jpg --attributes metadata",
-                    "sift --home <STATE> index --source fam --root <DIR> --file <DIR>/a.jpg --attributes ocr,visual_embed",
+                    "sift --home <STATE> index --source fam --root <DIR> --file <DIR>/a.jpg --attributes none",
+                    "sift --home <STATE> index --source fam --root <DIR> --file <DIR>/a.jpg --attributes photo:metadata,photo:ocr,txt:native_text",
+                    "sift --home <STATE> logs --run-id <RUN_ID> --level debug --limit 100",
                     "sift --home <STATE> search --include-historical --fields id,media,path --limit 25"
                 ]
             },

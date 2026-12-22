@@ -35,8 +35,18 @@
   },
   "storage_modes": ["local", "staged"],
   "attributes": {
+    "none_mode": "none",
     "implemented": ["metadata", "native_text", "ocr", "visual_embed"],
-    "unsupported": ["objects", "summary_plain", "summary_deep", "transcript"]
+    "unsupported": ["objects", "summary_plain", "summary_deep", "transcript"],
+    "scopes": ["photo", "video", "document", "pdf", "docx", "txt", "md"],
+    "applicability": {
+      "photo": ["metadata", "ocr", "visual_embed"],
+      "video": ["metadata", "ocr", "visual_embed"],
+      "pdf": ["metadata", "native_text", "ocr"],
+      "docx": ["metadata", "native_text"],
+      "txt": ["metadata", "native_text"],
+      "md": ["metadata", "native_text"]
+    }
   },
   "commands": [
     {
@@ -86,12 +96,13 @@
         "--verify",
         "--ocr",
         "--embed",
-        "--attributes <CSV>",
+        "--attributes <none|CSV with optional <type>:<attr>>",
         "--min-size <BYTES|K|M|G|KB|MB|GB|KiB|MiB|GiB>",
         "--sort <name|size-desc|size-asc>",
         "--max-files <1..1000000>",
         "--no-prune",
         "--allow-home-in-root",
+        "--debug",
         "--stride-ms <100..3600000>"
       ],
       "output": "json"
@@ -108,6 +119,19 @@
       "needs_catalog": true,
       "summary": "Summarize asset counts by media/kind/attribute, observations (current/historical), vectors, OCR, date range, GPS, duplicates",
       "args": [],
+      "output": "json"
+    },
+    {
+      "name": "logs",
+      "needs_catalog": true,
+      "summary": "Inspect in-DB runtime_logs events (progress and debug; no separate log files, zero file-content/EXIF/GPS/OCR/vector logging)",
+      "args": [
+        "--run-id <RUN_ID>",
+        "--level <debug|info|warn|error>",
+        "--after-id <ID>",
+        "--limit <1..500>",
+        "--live"
+      ],
       "output": "json"
     },
     {
@@ -217,6 +241,7 @@
       "supported_ops": [
         "status",
         "stats",
+        "logs",
         "duplicates",
         "search",
         "inspect",
@@ -240,6 +265,7 @@
   ],
   "limits": {
     "max_search_limit": 100,
+    "max_log_limit": 500,
     "max_contact_sheet_ids": 36,
     "max_contact_sheet_cols": 12,
     "min_contact_sheet_thumb": 64,

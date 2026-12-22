@@ -68,6 +68,20 @@ enum Action {
     Status,
     /// Summarize catalog counts, media, kinds, vectors, date range, and GPS
     Stats,
+    /// Inspect in-DB runtime logs (progress and debug events)
+    Logs {
+        #[arg(long)]
+        run_id: Option<String>,
+        #[arg(long)]
+        level: Option<String>,
+        #[arg(long)]
+        after_id: Option<i64>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// For staged catalogs, read local 0700 work-dir DB directly even while sift.lock is held
+        #[arg(long)]
+        live: bool,
+    },
     Duplicates,
     Search(Box<SearchCli>),
     /// Return full evidence, resolved file paths, and vector availability for one hit
@@ -273,6 +287,20 @@ fn migrate_v1_to_v2(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn migrate_v2_to_v3(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS runtime_logs(id INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT NOT NULL,
+            at TEXT NOT NULL,level TEXT NOT NULL CHECK(level IN ('info','debug','warn','error')),
+            stage TEXT NOT NULL,source TEXT,path TEXT,asset_id TEXT,message TEXT NOT NULL,detail TEXT);
+         CREATE INDEX IF NOT EXISTS logs_by_run ON runtime_logs(run_id,id);
+         CREATE INDEX IF NOT EXISTS logs_by_level ON runtime_logs(level,id);
+         PRAGMA user_version=3;",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn open(home: &Path, write: bool) -> Result<Connection> {
     let db = home.join("catalog.sqlite3");
     ensure!(!db.is_symlink(), "refusing symlink catalog");
@@ -285,8 +313,12 @@ fn open(home: &Path, write: bool) -> Result<Connection> {
         .context("catalog unavailable, check --home or index a directory first")?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == 0 && !write && scalar(&conn, "SELECT count(*) FROM sqlite_master")? == 0 {
+        bail!("catalog unavailable: catalog is still initializing");
+    }
     ensure!(
-        version == 2
+        version == 3
+            || version == 2
             || version == 1
             || (version == 0 && write && scalar(&conn, "SELECT count(*) FROM sqlite_master")? == 0),
         "unsupported catalog schema"
@@ -297,6 +329,9 @@ fn open(home: &Path, write: bool) -> Result<Connection> {
             conn.execute_batch(include_str!("schema.sql"))?;
         } else if version == 1 {
             migrate_v1_to_v2(&conn)?;
+            migrate_v2_to_v3(&conn)?;
+        } else if version == 2 {
+            migrate_v2_to_v3(&conn)?;
         }
     }
     Ok(conn)
@@ -422,7 +457,12 @@ fn render_contact_sheet(
     }))
 }
 
-fn run_batch(c: &Connection, input: &str, worker: &mut Option<Worker>) -> Result<Value> {
+fn run_batch(
+    c: &Connection,
+    input: &str,
+    worker: &mut Option<Worker>,
+    logs_source_db: &str,
+) -> Result<Value> {
     use std::io::Read;
     let mut reader: Box<dyn BufRead> = if input == "-" {
         Box::new(BufReader::new(io::stdin()))
@@ -529,6 +569,28 @@ fn run_batch(c: &Connection, input: &str, worker: &mut Option<Worker>) -> Result
             let res = match op.as_str() {
                 "status" => query::status(c)?,
                 "stats" => agent::stats(c)?,
+                "logs" => {
+                    let run_id = opt_str(obj, "run_id")?;
+                    let level = opt_str(obj, "level")?;
+                    let after_id = match obj.remove("after_id") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::Number(n)) => {
+                            Some(n.as_i64().context("invalid: after_id must be an integer")?)
+                        }
+                        Some(_) => bail!("invalid: after_id must be an integer"),
+                    };
+                    let limit =
+                        usize::try_from(opt_u64(obj, "limit", 100)?).context("invalid range")?;
+                    query::logs(
+                        c,
+                        run_id.as_deref(),
+                        level.as_deref(),
+                        after_id,
+                        limit,
+                        logs_source_db,
+                        false,
+                    )?
+                }
                 "duplicates" => query::duplicates(c)?,
                 "capabilities" => agent::capabilities(),
                 "schema" => agent::schema()?,
@@ -651,6 +713,41 @@ fn run() -> Result<(Option<String>, Value, i32)> {
             ingest::index(&home_raw, &home, opts, cli.storage, cli.work_dir.as_deref())?;
         return Ok((None, v, code));
     }
+    if let Action::Logs {
+        run_id,
+        level,
+        after_id,
+        limit,
+        live,
+    } = cli.command
+    {
+        let (logs_dir, source_db, active_lock) = storage::resolve_logs_db_dir(
+            &home_raw,
+            &home,
+            cli.storage,
+            cli.work_dir.as_deref(),
+            live,
+        )?;
+        let c = open(&logs_dir, false)?;
+        let _ = c.execute_batch("BEGIN");
+        let v = query::logs(
+            &c,
+            run_id.as_deref(),
+            level.as_deref(),
+            after_id,
+            limit,
+            source_db,
+            active_lock,
+        )?;
+        return Ok((None, v, 0));
+    }
+    let is_staged_read =
+        cli.storage == storage::StorageMode::Staged || home.join(storage::MANIFEST_FILE).exists();
+    let batch_source_db = if is_staged_read {
+        "staged_published_cache"
+    } else {
+        "local_live"
+    };
     let read_dir =
         storage::resolve_read_db_dir(&home_raw, &home, cli.storage, cli.work_dir.as_deref())?;
     let c = open(&read_dir, false)?;
@@ -715,7 +812,7 @@ fn run() -> Result<(Option<String>, Value, i32)> {
                 .collect();
             render_contact_sheet(&c, &list, &out, cols, thumb, &mut worker)?
         }
-        Action::Batch { input } => run_batch(&c, &input, &mut worker)?,
+        Action::Batch { input } => run_batch(&c, &input, &mut worker, batch_source_db)?,
         Action::Serve { port } => {
             drop(c);
             http::serve(&read_dir, port)?;
@@ -761,7 +858,7 @@ mod tests {
     fn new_catalog_has_fts_and_revision() {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(include_str!("schema.sql")).unwrap();
-        assert_eq!(scalar(&c, "PRAGMA user_version").unwrap(), 2);
+        assert_eq!(scalar(&c, "PRAGMA user_version").unwrap(), 3);
         assert_eq!(scalar(&c, "SELECT n FROM revision").unwrap(), 0);
         assert_eq!(scalar(&c, "SELECT count(*) FROM words").unwrap(), 0);
         assert_eq!(scalar(&c, "SELECT count(*) FROM observations").unwrap(), 0);
@@ -769,9 +866,10 @@ mod tests {
             scalar(&c, "SELECT count(*) FROM asset_attributes").unwrap(),
             0
         );
+        assert_eq!(scalar(&c, "SELECT count(*) FROM runtime_logs").unwrap(), 0);
     }
     #[test]
-    fn migrates_v1_catalog_to_v2() {
+    fn migrates_v1_catalog_to_v2_and_v3() {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(
             "CREATE TABLE sources(alias TEXT PRIMARY KEY,root TEXT UNIQUE NOT NULL,device TEXT NOT NULL,running INTEGER NOT NULL,last_complete TEXT,report TEXT);
@@ -813,5 +911,8 @@ mod tests {
             .unwrap(),
             3
         );
+        migrate_v2_to_v3(&c).unwrap();
+        assert_eq!(scalar(&c, "PRAGMA user_version").unwrap(), 3);
+        assert_eq!(scalar(&c, "SELECT count(*) FROM runtime_logs").unwrap(), 0);
     }
 }

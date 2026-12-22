@@ -476,3 +476,53 @@ pub fn resolve_read_db_dir(
     }
     Ok(cache_dir)
 }
+
+pub fn resolve_logs_db_dir(
+    home_raw: &Path,
+    home: &Path,
+    explicit_storage: StorageMode,
+    explicit_work_dir: Option<&Path>,
+    live: bool,
+) -> Result<(PathBuf, &'static str, bool)> {
+    ensure!(
+        !is_symlink_path(home_raw),
+        "invalid: refusing symlink catalog home"
+    );
+    let manifest_path = home.join(MANIFEST_FILE);
+    let lock_path = home.join(LOCK_FILE);
+    ensure!(
+        !is_symlink_path(&manifest_path),
+        "invalid: refusing symlink manifest"
+    );
+    ensure!(
+        !is_symlink_path(&lock_path),
+        "invalid: refusing symlink lock file"
+    );
+    let is_staged =
+        manifest_path.exists() || lock_path.exists() || explicit_storage == StorageMode::Staged;
+    let active_lock = is_staged && lock_path.exists();
+    if live && is_staged {
+        let work_dir = resolve_work_dir(home, explicit_work_dir, None)?;
+        let work_db = work_dir.join(DB_FILE);
+        ensure!(
+            !is_symlink_path(&work_db),
+            "invalid: refusing symlink catalog"
+        );
+        if work_db.is_file() {
+            return Ok((work_dir, "staged_live_workdir", active_lock));
+        }
+        ensure!(
+            !active_lock,
+            "catalog_locked: shared catalog write in progress at {} and no local work-dir catalog exists yet at {}",
+            lock_path.display(),
+            work_db.display()
+        );
+    }
+    let dir = resolve_read_db_dir(home_raw, home, explicit_storage, explicit_work_dir)?;
+    let source_db = if is_staged {
+        "staged_published_cache"
+    } else {
+        "local_live"
+    };
+    Ok((dir, source_db, active_lock))
+}

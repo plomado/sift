@@ -21,5 +21,10 @@ CREATE INDEX parts ON segments(hash);
 CREATE VIRTUAL TABLE words USING fts5(body);
 CREATE TABLE revision(n INTEGER);
 INSERT INTO revision VALUES (0);
-PRAGMA user_version=2;
+CREATE TABLE runtime_logs(id INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT NOT NULL,
+    at TEXT NOT NULL,level TEXT NOT NULL CHECK(level IN ('info','debug','warn','error')),
+    stage TEXT NOT NULL,source TEXT,path TEXT,asset_id TEXT,message TEXT NOT NULL,detail TEXT);
+CREATE INDEX logs_by_run ON runtime_logs(run_id,id);
+CREATE INDEX logs_by_level ON runtime_logs(level,id);
+PRAGMA user_version=3;
 COMMIT;

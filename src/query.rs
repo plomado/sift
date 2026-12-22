@@ -95,17 +95,45 @@ pub fn status(c: &Connection) -> Result<Value> {
             || counts["partial"].as_u64().unwrap_or(0) > 0;
         list.push(json!({"alias":name,"available":available,"last_complete":last,"counts":counts}));
     }
-    let mut capabilities = vec!["native_text", "metadata"];
-    let policy: String = c
-        .query_row("SELECT policy FROM assets LIMIT 1", [], |r| r.get(0))
-        .optional()?
-        .unwrap_or_default();
-    if policy.split(':').nth(1) == Some("true") {
-        capabilities.push("ocr");
-    }
-    if policy.split(':').nth(2) == Some("true") {
-        capabilities.push("visual");
-    }
+    let has_any = scalar(c, "SELECT EXISTS(SELECT 1 FROM assets)")? == 1;
+    let has_extracted = scalar(
+        c,
+        "SELECT EXISTS(SELECT 1 FROM assets WHERE policy!='sha-only')",
+    )? == 1;
+    let capabilities = if has_any && !has_extracted {
+        vec!["sha_only"]
+    } else {
+        let mut caps = vec!["native_text", "metadata"];
+        let (has_ocr, has_visual) = if has_table(c, "asset_attributes") {
+            (
+                scalar(
+                    c,
+                    "SELECT EXISTS(SELECT 1 FROM asset_attributes WHERE attribute='ocr' AND status='populated')",
+                )? == 1,
+                scalar(
+                    c,
+                    "SELECT EXISTS(SELECT 1 FROM asset_attributes WHERE attribute='visual_embed' AND status='populated')",
+                )? == 1,
+            )
+        } else {
+            let mut st = c.prepare("SELECT DISTINCT policy FROM assets")?;
+            let mut rr = st.query([])?;
+            let (mut ocr, mut vis) = (false, false);
+            while let Some(r) = rr.next()? {
+                let p: String = r.get(0)?;
+                ocr |= p.split(':').nth(1) == Some("true");
+                vis |= p.split(':').nth(2) == Some("true");
+            }
+            (ocr, vis)
+        };
+        if has_ocr {
+            caps.push("ocr");
+        }
+        if has_visual {
+            caps.push("visual");
+        }
+        caps
+    };
     Ok(
         json!({"snapshot":snapshot(c)?,"coverage":if partial{"partial"}else{"complete"},"sources":list,"capabilities":capabilities,
     "backlog":scalar(c,"SELECT count(*) FROM sources WHERE running=1")?}),
@@ -468,6 +496,93 @@ pub fn has_table(c: &Connection, name: &str) -> bool {
     )
     .map(|v| v == 1)
     .unwrap_or(false)
+}
+
+pub fn logs(
+    c: &Connection,
+    run_id: Option<&str>,
+    level: Option<&str>,
+    after_id: Option<i64>,
+    limit: usize,
+    source_db: &str,
+    active_lock: bool,
+) -> Result<Value> {
+    ensure!(
+        (1..=500).contains(&limit),
+        "invalid range: limit must be 1..=500"
+    );
+    ensure!(
+        matches!(level, None | Some("debug" | "info" | "warn" | "error")),
+        "invalid level: expected debug, info, warn, or error"
+    );
+    if let Some(rid) = run_id {
+        ensure!(
+            !rid.trim().is_empty() && rid.len() <= 128 && !rid.contains('\0'),
+            "invalid run_id"
+        );
+    }
+    if let Some(aid) = after_id {
+        ensure!(aid >= 0, "invalid after_id: must be >= 0");
+    }
+    if !has_table(c, "runtime_logs") {
+        return Ok(json!({
+            "source_db": source_db,
+            "active_lock": active_lock,
+            "run_id": run_id,
+            "total": 0,
+            "last_id": Value::Null,
+            "entries": []
+        }));
+    }
+    let mut st = c.prepare(
+        "SELECT id, run_id, at, level, stage, source, path, asset_id, message, detail
+         FROM runtime_logs
+         WHERE (?1 IS NULL OR run_id=?1)
+           AND (?2 IS NULL OR level=?2)
+           AND (?3 IS NULL OR id>?3)
+         ORDER BY id ASC
+         LIMIT ?4",
+    )?;
+    let mut rows = st.query(params![run_id, level, after_id, limit as i64])?;
+    let mut entries = Vec::new();
+    let mut last_id: Option<i64> = None;
+    while let Some(r) = rows.next()? {
+        let id: i64 = r.get(0)?;
+        last_id = Some(id);
+        let detail_raw: Option<String> = r.get(9)?;
+        let detail: Value = detail_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_else(|| detail_raw.map(Value::String).unwrap_or(Value::Null));
+        entries.push(json!({
+            "id": id,
+            "run_id": r.get::<_, String>(1)?,
+            "at": r.get::<_, String>(2)?,
+            "level": r.get::<_, String>(3)?,
+            "stage": r.get::<_, String>(4)?,
+            "source": r.get::<_, Option<String>>(5)?,
+            "path": r.get::<_, Option<String>>(6)?,
+            "asset_id": r.get::<_, Option<String>>(7)?,
+            "message": r.get::<_, String>(8)?,
+            "detail": detail
+        }));
+    }
+    let total: i64 = c.query_row(
+        "SELECT count(*) FROM runtime_logs
+         WHERE (?1 IS NULL OR run_id=?1)
+           AND (?2 IS NULL OR level=?2)
+           AND (?3 IS NULL OR id>?3)",
+        params![run_id, level, after_id],
+        |r| r.get(0),
+    )?;
+    Ok(json!({
+        "source_db": source_db,
+        "active_lock": active_lock,
+        "run_id": run_id,
+        "total": total,
+        "last_id": last_id,
+        "entries": entries
+    }))
 }
 
 fn asset_locations(c: &Connection, hash: &str) -> Result<Value> {

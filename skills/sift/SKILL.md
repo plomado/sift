@@ -22,26 +22,34 @@ sift doctor         # Probe Python worker, Tesseract OCR, and ONNX models
 ```bash
 sift --home <STATE> status      # Snapshot rev, source coverage, backlog
 sift --home <STATE> stats       # Assets, media, kinds, attributes, observations, vectors, dates, GPS
+sift --home <STATE> logs [--run-id ID] [--level debug|info|warn|error] [--after-id N] [--limit 100] [--live]
 sift --home <STATE> duplicates  # Identical active files grouped by SHA-256 asset_id
 ```
 
 ## Index explicitly (folder or specific files; partial scans never prune)
 
 ```bash
+# True SHA-and-location-only pilot (zero Python worker startup; no EXIF/GPS/decoding/OCR/embeddings)
+sift --home <STATE> index --source <ALIAS> --root <DIR> --attributes none
+
 # Default local WAL catalog (0700 owner-only, disjoint from --root)
-sift --home <STATE> index --source <ALIAS> --root <DIR> [--attributes metadata,native_text,ocr,visual_embed]
+sift --home <STATE> index --source <ALIAS> --root <DIR> [--attributes photo:visual_embed,pdf:ocr,txt:native_text]
 
 # Partial size-ordered dry-run and batch (leaves unscanned files present/current)
-sift --home <STATE> index --source <ALIAS> --root <DIR> --min-size 1M --sort size-desc --max-files 5 --dry-run
+sift --home <STATE> index --source <ALIAS> --root <DIR> --min-size 1M --sort size-desc --max-files 5 --attributes none --dry-run
 
 # Specific files (repeatable; enriches existing SHAs without losing prior attributes)
-sift --home <STATE> index --source <ALIAS> --root <DIR> --file <DIR>/a.jpg --attributes ocr,visual_embed
+sift --home <STATE> index --source <ALIAS> --root <DIR> --file <DIR>/a.jpg --attributes photo:ocr,photo:visual_embed
 
 # Staged single-writer DELETE-mode snapshot catalog inside a dedicated share subdir (zero WAL/SHM on share)
-sift --home <SHARE_SUBDIR> --storage staged --work-dir <LOCAL_0700> index --source share --root <SHARE_ROOT> --allow-home-in-root --min-size 1M --sort size-desc --max-files 5
+sift --home <SHARE_SUBDIR> --storage staged --work-dir <LOCAL_0700> index --source share --root <SHARE_ROOT> --allow-home-in-root --min-size 1M --sort size-desc --max-files 5 --attributes none --debug
+# Live-inspect staged runtime logs from local work_dir even while sift.lock is held
+sift --home <SHARE_SUBDIR> --work-dir <LOCAL_0700> logs --live --level info --limit 100
 ```
 
-- **Implemented attributes (offline):** `metadata`, `native_text`, `ocr`, `visual_embed`
+- **SHA-only mode:** `--attributes none` (exclusive; zero Python worker startup; never downgrades enriched SHAs).
+- **Implemented attributes (offline, file-type-aware):** `metadata` (all), `native_text` (`pdf`/`docx`/`txt`/`md`), `ocr` (`photo`/`video`/`pdf`), `visual_embed` (`photo`/`video`). Optional `<type>:<attr>` scopes: `photo`, `video`, `document`, `pdf`, `docx`, `txt`, `md`.
+- **In-DB runtime logs:** All progress/debug logs live in one `runtime_logs` table inside `catalog.sqlite3` (no separate log file; zero file-content/EXIF/GPS/OCR/vector logging). Pass `--debug` on `index` for skips, deferrals, and worker probes.
 - **Planned / unsupported (exit 3, `ATTRIBUTE_UNSUPPORTED`):** `objects`, `summary_plain`, `summary_deep`, `transcript`
 
 ## Token-efficient search & SHA inspection

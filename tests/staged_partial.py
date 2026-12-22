@@ -214,7 +214,7 @@ def main():
         assert manifest["sqlite_journal"] == "DELETE" and manifest["single_writer_only"] is True
         with sqlite3.connect((staged_home / "catalog.sqlite3").as_uri() + "?mode=ro&immutable=1", uri=True) as con:
             assert con.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
-            assert con.execute("PRAGMA user_version").fetchone()[0] == 2
+            assert con.execute("PRAGMA user_version").fetchone()[0] == 3
             assert con.execute("SELECT last_complete FROM sources WHERE alias='share'").fetchone()[0] is None
             assert con.execute("SELECT count(*) FROM files WHERE present=1").fetchone()[0] == 5
 
@@ -434,6 +434,224 @@ def main():
         assert r_bad.returncode == 1, r_bad.stderr
         assert json.loads(r_bad.stderr)["code"] == "CATALOG_CORRUPT"
         manifest_p.write_text(orig_manifest)
+
+        # 11. Guide token budget check (<1,000 tokens).
+        guide_txt = run_sift(binary, ["guide"], env=env).stdout
+        assert len(guide_txt.split()) < 650, f"guide too long: {len(guide_txt.split())} words"
+
+        # 12. True SHA-and-location-only mode (--attributes none) with broken SIFT_PYTHON (zero worker startup).
+        sha_env = env.copy()
+        sha_env["SIFT_PYTHON"] = "/nonexistent/python3"
+        sha_env.pop("SIFT_MODELS", None)
+        sha_src = base / "sha_src"
+        sha_src.mkdir()
+        sha_home = base / "sha_home"
+        sha_home.mkdir(mode=0o700)
+        sha_expected = []
+        for idx in range(7):
+            sz = make_sized_png(sha_src / f"big_{idx:02d}.png", seed=2000 + idx, target_min_bytes=1_060_000 + idx * 60_000)
+            sha_expected.append((f"big_{idx:02d}.png", sz))
+        sha_expected.sort(key=lambda t: (-t[1], t[0]))
+
+        # JPEG with EXIF DateTimeOriginal + GPS + sentinel phrase in txt.
+        exif_jpg = sha_src / "exif_gps.jpg"
+        exif = Image.Exif()
+        exif[0x9003] = "2024:12:25 08:15:00"
+        exif[0x0132] = "2024:12:25 08:15:00"
+        exif[0x8825] = {1: "N", 2: (35.0, 0.0, 0.0), 3: "W", 4: (80.0, 0.0, 0.0)}
+        Image.new("RGB", (320, 240), (120, 160, 200)).save(exif_jpg, format="JPEG", exif=exif.tobytes())
+        secret_sentinel = "SECRET_NEVER_LOG_THIS_BODY_99182"
+        txt_doc = sha_src / "note.txt"
+        txt_doc.write_text(f"{secret_sentinel}\nPlain text body.\n")
+        md_doc = sha_src / "readme.md"
+        md_doc.write_text("# Heading\nMarkdown sentinel MD_NEVER_LOG_7731\n")
+
+        # Invalid combinations with none -> exit 2.
+        for bad_args in (
+            ["--attributes", "none,ocr"],
+            ["--attributes", "none", "--ocr"],
+            ["--attributes", "none", "--embed"],
+            ["--attributes", "photo:none"],
+        ):
+            r_inv = run_sift(binary, ["--home", str(sha_home), "index", "--source", "sha", "--root", str(sha_src), *bad_args], env=sha_env)
+            assert r_inv.returncode == 2, f"{bad_args}: {r_inv.returncode} {r_inv.stderr}"
+            assert json.loads(r_inv.stderr)["code"] == "INVALID_ARGS"
+
+        # 5-file >1 MB size-desc dry-run + live with broken Python.
+        r_sdry = run_sift(binary, ["--home", str(sha_home), "index", "--source", "sha", "--root", str(sha_src), "--min-size", "1M", "--sort", "size-desc", "--max-files", "5", "--attributes", "none", "--debug", "--dry-run"], env=sha_env)
+        assert r_sdry.returncode == 0, r_sdry.stderr
+        sdry = json.loads(r_sdry.stdout)
+        assert sdry["sha_only"] is True and sdry["attributes_spec"] == ["none"]
+        assert [p["path"] for p in sdry["selected_preview"]] == [t[0] for t in sha_expected[:5]]
+        assert all(p["sha_only"] is True for p in sdry["selected_preview"])
+
+        r_s1 = run_sift(binary, ["--home", str(sha_home), "index", "--source", "sha", "--root", str(sha_src), "--min-size", "1M", "--sort", "size-desc", "--max-files", "5", "--attributes", "none", "--debug"], env=sha_env)
+        assert r_s1.returncode == 0, r_s1.stderr
+        s1 = json.loads(r_s1.stdout)
+        assert s1["counts"]["indexed"] == 5 and s1["counts"]["deferred"] == 2 and s1["run_id"].startswith("run_")
+        # Second --max-files 5 pass skips the 5 unchanged files (emitting debug/file_skip) and advances to the remaining 2.
+        r_srep = run_sift(binary, ["--home", str(sha_home), "index", "--source", "sha", "--root", str(sha_src), "--min-size", "1M", "--sort", "size-desc", "--max-files", "5", "--attributes", "none", "--debug"], env=sha_env)
+        assert r_srep.returncode == 0, r_srep.stderr
+        srep = json.loads(r_srep.stdout)
+        assert srep["counts"]["unchanged"] == 5 and srep["counts"]["indexed"] == 2 and srep["counts"]["deferred"] == 0, srep
+        # Third pass confirms all 7 >1 MB files are unchanged with zero new indexing.
+        r_s2 = run_sift(binary, ["--home", str(sha_home), "index", "--source", "sha", "--root", str(sha_src), "--min-size", "1M", "--sort", "size-desc", "--max-files", "5", "--attributes", "none"], env=sha_env)
+        assert r_s2.returncode == 0, r_s2.stderr
+        s2 = json.loads(r_s2.stdout)
+        assert s2["counts"]["unchanged"] == 7 and s2["counts"]["indexed"] == 0, s2
+
+        # Index EXIF/GPS jpeg + copy + move + edit in SHA-only mode.
+        r_ex = run_sift(binary, ["--home", str(sha_home), "index", "--source", "sha", "--root", str(sha_src), "--file", str(exif_jpg), "--file", str(txt_doc), "--file", str(md_doc), "--attributes", "none", "--debug"], env=sha_env)
+        assert r_ex.returncode == 0, r_ex.stderr
+        exif_sha = hashlib.sha256(exif_jpg.read_bytes()).hexdigest()
+        conn_sha = sqlite3.connect(sha_home / "catalog.sqlite3")
+        assert conn_sha.execute("PRAGMA user_version").fetchone()[0] == 3
+        row_ex = conn_sha.execute("SELECT policy, captured, lat, lon FROM assets WHERE hash=?", (exif_sha,)).fetchone()
+        assert row_ex == ("sha-only", None, None, None), row_ex
+        assert conn_sha.execute("SELECT count(*) FROM segments").fetchone()[0] == 0
+        assert conn_sha.execute("SELECT count(*) FROM asset_attributes").fetchone()[0] == 0
+        # Verify zero separate log files anywhere in sha_home.
+        log_files = [p.name for p in sha_home.iterdir() if p.suffix in (".log", ".jsonl", ".txt")]
+        assert not log_files, f"unexpected separate log files: {log_files}"
+        # Verify status reports sha_only.
+        st_sha = json.loads(run_sift(binary, ["--home", str(sha_home), "status"], env=sha_env).stdout)
+        assert st_sha["capabilities"] == ["sha_only"], st_sha["capabilities"]
+
+        # Copy, move, edit in SHA-only mode -> historical observation tracking.
+        exif_copy = sha_src / "exif_copy.jpg"
+        exif_copy.write_bytes(exif_jpg.read_bytes())
+        r_cp = run_sift(binary, ["--home", str(sha_home), "index", "--source", "sha", "--root", str(sha_src), "--file", str(exif_copy), "--attributes", "none"], env=sha_env)
+        assert r_cp.returncode == 0 and json.loads(r_cp.stdout)["counts"]["duplicate"] == 1
+        exif_moved = sha_src / "exif_moved.jpg"
+        exif_copy.rename(exif_moved)
+        # Full SHA-only scan marks exif_copy.jpg historical, exif_moved.jpg current.
+        r_full_sha = run_sift(binary, ["--home", str(sha_home), "index", "--source", "sha", "--root", str(sha_src), "--attributes", "none"], env=sha_env)
+        assert r_full_sha.returncode == 0, r_full_sha.stderr
+        asset_ex = json.loads(run_sift(binary, ["--home", str(sha_home), "asset", exif_sha], env=sha_env).stdout)
+        cur_p = {l["path"] for l in asset_ex["locations"]["current"]}
+        hist_p = {l["path"] for l in asset_ex["locations"]["historical"]}
+        assert {"exif_gps.jpg", "exif_moved.jpg"}.issubset(cur_p) and "exif_copy.jpg" in hist_p
+
+        # Later enrich ONLY exif_gps.jpg to metadata (using real Python), then confirm --attributes none never downgrades it!
+        r_enr = run_sift(binary, ["--home", str(sha_home), "index", "--source", "sha", "--root", str(sha_src), "--file", str(exif_jpg), "--attributes", "metadata"], env=env)
+        assert r_enr.returncode == 0, r_enr.stderr
+        row_enr = conn_sha.execute("SELECT policy, captured, lat, lon FROM assets WHERE hash=?", (exif_sha,)).fetchone()
+        assert row_enr[0].startswith("extract-2:") and row_enr[1] and row_enr[2] is not None and row_enr[3] is not None, row_enr
+        r_nodown = run_sift(binary, ["--home", str(sha_home), "index", "--source", "sha", "--root", str(sha_src), "--file", str(exif_jpg), "--attributes", "none", "--verify"], env=sha_env)
+        assert r_nodown.returncode == 0, r_nodown.stderr
+        row_after = conn_sha.execute("SELECT policy, captured, lat, lon FROM assets WHERE hash=?", (exif_sha,)).fetchone()
+        assert row_after == row_enr, (row_after, row_enr)
+        conn_sha.close()
+
+        # Verify zero file-content, EXIF date, or GPS leaked into runtime_logs.
+        all_logs_raw = run_sift(binary, ["--home", str(sha_home), "logs", "--limit", "500"], env=sha_env).stdout
+        for forbidden_tok in (secret_sentinel, "MD_NEVER_LOG_7731", "2024:12:25", "2024-12-25", "35.0", "-80.0"):
+            assert forbidden_tok not in all_logs_raw, f"privacy leak in runtime_logs: {forbidden_tok}"
+        rep_logs = json.loads(run_sift(binary, ["--home", str(sha_home), "logs", "--run-id", srep["run_id"], "--level", "debug", "--limit", "50"], env=sha_env).stdout)
+        assert rep_logs["source_db"] == "local_live" and rep_logs["active_lock"] is False
+        assert any(e["stage"] == "file_skip" for e in rep_logs["entries"])
+        assert not any(e["stage"] == "worker_probe" for e in rep_logs["entries"])
+        # Verify --after-id pagination.
+        if rep_logs["entries"]:
+            first_id = rep_logs["entries"][0]["id"]
+            page2 = json.loads(run_sift(binary, ["--home", str(sha_home), "logs", "--run-id", srep["run_id"], "--level", "debug", "--after-id", str(first_id)], env=sha_env).stdout)
+            assert all(e["id"] > first_id for e in page2["entries"])
+
+        # 13. Smart file-type-aware attribute applicability.
+        app_home = base / "app_home"
+        app_home.mkdir(mode=0o700)
+        app_env = env.copy()
+        app_env.pop("SIFT_MODELS", None)
+        # Document-only visual_embed must NOT require SIFT_MODELS.
+        r_doc_only = run_sift(binary, ["--home", str(app_home), "index", "--source", "app", "--root", str(sha_src), "--file", str(txt_doc), "--attributes", "native_text,visual_embed"], env=app_env)
+        assert r_doc_only.returncode == 0, r_doc_only.stderr
+        txt_sha = hashlib.sha256(txt_doc.read_bytes()).hexdigest()
+        txt_asset = json.loads(run_sift(binary, ["--home", str(app_home), "asset", txt_sha], env=app_env).stdout)
+        assert txt_asset["attributes"]["details"]["native_text"]["status"] == "populated"
+        assert txt_asset["attributes"]["details"]["visual_embed"]["status"] == "not_applicable"
+        # Scoped selection leaving .md SHA-only while enriching photo metadata.
+        r_sc = run_sift(binary, ["--home", str(app_home), "index", "--source", "app", "--root", str(sha_src), "--file", str(exif_jpg), "--file", str(md_doc), "--attributes", "photo:metadata,txt:native_text", "--debug"], env=app_env)
+        assert r_sc.returncode == 0, r_sc.stderr
+        md_sha = hashlib.sha256(md_doc.read_bytes()).hexdigest()
+        md_asset = json.loads(run_sift(binary, ["--home", str(app_home), "asset", md_sha], env=app_env).stdout)
+        assert md_asset["policy"] == "sha-only" and md_asset["attributes"]["populated"] == []
+        # Dry-run matrix for global native_text,ocr,visual_embed across photo + txt.
+        r_gdry = run_sift(binary, ["--home", str(app_home), "index", "--source", "app", "--root", str(sha_src), "--file", str(exif_jpg), "--file", str(txt_doc), "--attributes", "native_text,ocr,visual_embed", "--dry-run"], env=app_env)
+        assert r_gdry.returncode == 0, r_gdry.stderr
+        by_p = {e["path"]: e for e in json.loads(r_gdry.stdout)["selected_preview"]}
+        assert "native_text" in by_p["exif_gps.jpg"]["not_applicable_attributes"]
+        assert "ocr" in by_p["exif_gps.jpg"]["applicable_attributes"] and "visual_embed" in by_p["exif_gps.jpg"]["applicable_attributes"]
+        assert "ocr" in by_p["note.txt"]["not_applicable_attributes"] and "visual_embed" in by_p["note.txt"]["not_applicable_attributes"]
+        assert "native_text" in by_p["note.txt"]["applicable_attributes"]
+
+        # 14. Batch op "logs".
+        r_blog = subprocess.run(
+            [str(binary), "--home", str(sha_home), "batch", "--input", "-"],
+            input='{"id":"L1","op":"logs","level":"info","limit":5}\n',
+            text=True, capture_output=True, env=sha_env, timeout=30, check=False,
+        )
+        assert r_blog.returncode == 0, r_blog.stderr
+        bl = json.loads(r_blog.stdout.splitlines()[0])
+        assert bl["ok"] is True and bl["id"] == "L1" and bl["result"]["source_db"] == "local_live" and len(bl["result"]["entries"]) == 5
+
+        # 15. Staged --live visibility while sift.lock is held, crash/resume preserving logs, and zero WAL on share.
+        live_share = base / "live_share"
+        live_share.mkdir(mode=0o755)
+        live_work = base / "live_work"
+        live_work.mkdir(mode=0o700)
+        live_home = live_share / ".sift-catalog"
+        for i in range(6):
+            make_sized_png(live_share / f"f_{i}.png", seed=3000 + i, target_min_bytes=1_050_000 + i * 20_000)
+        r_lv1 = run_sift(binary, ["--home", str(live_home), "--storage", "staged", "--work-dir", str(live_work), "index", "--source", "lv", "--root", str(live_share), "--allow-home-in-root", "--min-size", "1M", "--sort", "size-desc", "--max-files", "3", "--attributes", "none", "--debug"], env=sha_env)
+        assert r_lv1.returncode == 0, r_lv1.stderr
+        lv1_run = json.loads(r_lv1.stdout)["run_id"]
+        # Simulate an active writer or crashed writer holding sift.lock.
+        lv_lock = live_home / "sift.lock"
+        lv_lock.write_text('{"pid":99998,"mode":"staged"}\n')
+        r_lv_blk = run_sift(binary, ["--home", str(live_home), "--work-dir", str(live_work), "logs"], env=sha_env)
+        assert r_lv_blk.returncode == 1 and json.loads(r_lv_blk.stderr)["code"] == "CATALOG_LOCKED"
+        r_lv_live = run_sift(binary, ["--home", str(live_home), "--work-dir", str(live_work), "logs", "--live", "--run-id", lv1_run, "--limit", "50"], env=sha_env)
+        assert r_lv_live.returncode == 0, r_lv_live.stderr
+        lv_live = json.loads(r_lv_live.stdout)
+        assert lv_live["source_db"] == "staged_live_workdir" and lv_live["active_lock"] is True
+        assert any(e["stage"] == "complete" for e in lv_live["entries"])
+        # Remove stale lock and resume -> prior run logs are preserved and published to share.
+        lv_lock.unlink()
+        r_lv2 = run_sift(binary, ["--home", str(live_home), "--storage", "staged", "--work-dir", str(live_work), "index", "--source", "lv", "--root", str(live_share), "--allow-home-in-root", "--min-size", "1M", "--sort", "size-desc", "--max-files", "3", "--attributes", "none", "--debug"], env=sha_env)
+        assert r_lv2.returncode == 0, r_lv2.stderr
+        lv2_run = json.loads(r_lv2.stdout)["run_id"]
+        lv_pub = json.loads(run_sift(binary, ["--home", str(live_home), "--work-dir", str(live_work), "logs", "--limit", "200"], env=sha_env).stdout)
+        assert lv_pub["source_db"] == "staged_published_cache" and lv_pub["active_lock"] is False
+        run_ids_seen = {e["run_id"] for e in lv_pub["entries"]}
+        assert {lv1_run, lv2_run}.issubset(run_ids_seen), run_ids_seen
+        assert not [p for p in live_home.iterdir() if p.name.endswith(("-wal", "-shm", "-journal", ".log", ".jsonl"))]
+
+        # 16. Concurrent live local-WAL read during an active index run (zero SQLITE_BUSY).
+        conc_home = base / "conc_home"
+        conc_home.mkdir(mode=0o700)
+        conc_src = base / "conc_src"
+        conc_src.mkdir()
+        for i in range(10):
+            make_sized_png(conc_src / f"c_{i:02d}.png", seed=4000 + i, target_min_bytes=1_200_000)
+        idx_proc = subprocess.Popen(
+            [str(binary), "--home", str(conc_home), "index", "--source", "cc", "--root", str(conc_src), "--attributes", "none", "--debug"],
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=sha_env,
+        )
+        poll_ok = 0
+        poll_errors = []
+        while idx_proc.poll() is None:
+            pr = run_sift(binary, ["--home", str(conc_home), "logs", "--limit", "50"], env=sha_env)
+            if pr.returncode == 0:
+                poll_ok += 1
+            else:
+                msg = pr.stderr
+                if "CATALOG_MISSING" not in msg:
+                    poll_errors.append(msg)
+        idx_out, idx_err = idx_proc.communicate(timeout=30)
+        assert idx_proc.returncode == 0, idx_err
+        assert not poll_errors, f"concurrent WAL read errors: {poll_errors}"
+        final_conc = json.loads(run_sift(binary, ["--home", str(conc_home), "logs", "--limit", "100"], env=sha_env).stdout)
+        assert final_conc["total"] >= 12 and final_conc["source_db"] == "local_live"
 
     print(f"Passed staged_partial.py (models={models_available})")
 
