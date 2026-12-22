@@ -293,13 +293,17 @@ fn render_contact_sheet(
 ) -> Result<Value> {
     ensure!((1..=12).contains(&cols), "invalid cols (1..=12)");
     ensure!((64..=512).contains(&thumb), "invalid thumb (64..=512)");
+    ensure!(
+        !out_raw.symlink_metadata().is_ok_and(|m| m.is_symlink()),
+        "invalid: refusing symlink output"
+    );
     let out = canonical_new(out_raw)?;
     checkout_guard(&out)?;
     for root in query::all_source_roots(c)? {
         separate(&root, &out)?;
     }
     ensure!(
-        !out.exists() || !out.symlink_metadata()?.is_symlink(),
+        !out.symlink_metadata().is_ok_and(|m| m.is_symlink()),
         "invalid: refusing symlink output"
     );
     let items = query::resolve_contact_sheet_items(c, ids)?;
@@ -332,20 +336,60 @@ fn render_contact_sheet(
 }
 
 fn run_batch(c: &Connection, input: &str, worker: &mut Option<Worker>) -> Result<Value> {
-    let reader: Box<dyn BufRead> = if input == "-" {
+    use std::io::Read;
+    let mut reader: Box<dyn BufRead> = if input == "-" {
         Box::new(BufReader::new(io::stdin()))
     } else {
         let p = Path::new(input);
         ensure!(p.is_file(), "invalid batch input file");
         Box::new(BufReader::new(fs::File::open(p)?))
     };
+    const MAX_LINE_BYTES: usize = 16384;
     let mut processed = 0usize;
     let mut failed = 0usize;
-    for (line_no, line_res) in reader.lines().enumerate() {
+    let mut line_no = 0usize;
+    loop {
+        let mut buf = Vec::new();
+        let n = (&mut reader)
+            .take((MAX_LINE_BYTES + 2) as u64)
+            .read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let truncated = !buf.ends_with(b"\n") && buf.len() > MAX_LINE_BYTES;
+        if truncated {
+            // Drain the remainder of this oversized line without buffering it.
+            let mut sink = [0u8; 4096];
+            loop {
+                let got = reader.read(&mut sink)?;
+                if got == 0 || sink[..got].contains(&b'\n') {
+                    break;
+                }
+            }
+        }
         if line_no >= 500 {
             bail!("invalid: batch max 500 lines");
         }
-        let line = line_res?;
+        line_no += 1;
+        if truncated {
+            processed += 1;
+            failed += 1;
+            let (mut err, _) = agent::error_json("invalid: batch line too large");
+            err["id"] = Value::Null;
+            println!("{err}");
+            continue;
+        }
+        let line = match String::from_utf8(buf) {
+            Ok(s) => s,
+            Err(_) => {
+                processed += 1;
+                failed += 1;
+                let (mut err, _) = agent::error_json("invalid: batch line must be UTF-8");
+                err["id"] = Value::Null;
+                println!("{err}");
+                continue;
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -353,7 +397,10 @@ fn run_batch(c: &Connection, input: &str, worker: &mut Option<Worker>) -> Result
         processed += 1;
         let mut rid_out = Value::Null;
         let outcome: Result<(Value, Value)> = (|| {
-            ensure!(trimmed.len() <= 16384, "invalid: batch line too large");
+            ensure!(
+                trimmed.len() <= MAX_LINE_BYTES,
+                "invalid: batch line too large"
+            );
             let mut req: Value = serde_json::from_str(trimmed).context("invalid JSONL request")?;
             let rid = req.get("id").cloned().unwrap_or(Value::Null);
             rid_out = rid.clone();
@@ -367,6 +414,26 @@ fn run_batch(c: &Connection, input: &str, worker: &mut Option<Worker>) -> Result
             obj.remove("id");
             obj.remove("op");
             obj.remove("cmd");
+            let opt_str =
+                |map: &mut serde_json::Map<String, Value>, key: &str| -> Result<Option<String>> {
+                    match map.remove(key) {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(Value::String(s)) => Ok(Some(s)),
+                        Some(_) => bail!("invalid: {key} must be a string"),
+                    }
+                };
+            let opt_u64 = |map: &mut serde_json::Map<String, Value>,
+                           key: &str,
+                           default: u64|
+             -> Result<u64> {
+                match map.remove(key) {
+                    None | Some(Value::Null) => Ok(default),
+                    Some(Value::Number(n)) => n
+                        .as_u64()
+                        .with_context(|| format!("invalid: {key} must be an unsigned integer")),
+                    Some(_) => bail!("invalid: {key} must be an unsigned integer"),
+                }
+            };
             let res = match op.as_str() {
                 "status" => query::status(c)?,
                 "stats" => agent::stats(c)?,
@@ -375,9 +442,7 @@ fn run_batch(c: &Connection, input: &str, worker: &mut Option<Worker>) -> Result
                 "schema" => agent::schema()?,
                 "examples" => agent::examples(),
                 "search" => {
-                    let fields = obj
-                        .remove("fields")
-                        .and_then(|v| v.as_str().map(str::to_string));
+                    let fields = opt_str(obj, "fields")?;
                     let q: Search = serde_json::from_value(Value::Object(obj.clone()))
                         .context("invalid search request")?;
                     if let Some(f) = fields {
@@ -401,22 +466,18 @@ fn run_batch(c: &Connection, input: &str, worker: &mut Option<Worker>) -> Result
                     query::inspect(c, hid, None)?
                 }
                 "nearby" => {
-                    let hid = obj
-                        .get("hit_id")
-                        .and_then(|v| v.as_str())
-                        .context("invalid: missing hit_id")?;
-                    let seconds = obj.get("seconds").and_then(|v| v.as_u64()).unwrap_or(30) as u32;
-                    query::inspect(c, hid, Some(seconds))?
+                    let hid = opt_str(obj, "hit_id")?.context("invalid: missing hit_id")?;
+                    let seconds = opt_u64(obj, "seconds", 30)?;
+                    let seconds = u32::try_from(seconds).context("invalid seconds")?;
+                    query::inspect(c, &hid, Some(seconds))?
                 }
                 "similar" => {
-                    let hid = obj
-                        .get("hit_id")
-                        .and_then(|v| v.as_str())
-                        .context("invalid: missing hit_id")?;
-                    let limit = obj.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
-                    let media = obj.get("media").and_then(|v| v.as_str());
-                    let fields = obj.get("fields").and_then(|v| v.as_str());
-                    query::similar(c, hid, limit, media, fields)?
+                    let hid = opt_str(obj, "hit_id")?.context("invalid: missing hit_id")?;
+                    let limit =
+                        usize::try_from(opt_u64(obj, "limit", 10)?).context("invalid range")?;
+                    let media = opt_str(obj, "media")?;
+                    let fields = opt_str(obj, "fields")?;
+                    query::similar(c, &hid, limit, media.as_deref(), fields.as_deref())?
                 }
                 other => bail!("invalid batch op: {other}"),
             };
@@ -438,7 +499,18 @@ fn run_batch(c: &Connection, input: &str, worker: &mut Option<Worker>) -> Result
 }
 
 fn run() -> Result<(Option<String>, Value, i32)> {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            if matches!(
+                e.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                e.exit();
+            }
+            bail!("invalid: {}", e.to_string().trim());
+        }
+    };
     match cli.command {
         Action::Guide => {
             if cli.json {

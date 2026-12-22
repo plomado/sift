@@ -236,6 +236,29 @@ def main():
         assert json.loads(bad_cs.stderr)["code"] == "BOUNDARY_VIOLATION"
         assert not inside_sheet.exists()
 
+        # Contact sheet symlink output refused before canonicalizing (victim file preserved).
+        victim = base / "victim.txt"
+        victim.write_text("KEEP ME")
+        link_out = out_dir / "link.png"
+        link_out.symlink_to(victim)
+        sym_cs = run_sift(
+            binary,
+            [
+                "--home", str(home), "contact-sheet",
+                "--ids", photo_ids[0],
+                "--out", str(link_out),
+            ],
+            env=env,
+        )
+        assert sym_cs.returncode == 2, sym_cs.stderr
+        assert json.loads(sym_cs.stderr)["code"] == "INVALID_ARGS"
+        assert victim.read_text() == "KEEP ME"
+
+        # Clap parse error returns JSON envelope with exit 2.
+        bad_flag = run_sift(binary, ["--bogus"], env=env)
+        assert bad_flag.returncode == 2, bad_flag.stderr
+        assert json.loads(bad_flag.stderr)["code"] == "INVALID_ARGS"
+
         # Contact sheet >36 IDs rejected with exit 2.
         too_many = ",".join(photo_ids[0] for _ in range(37))
         over_cs = run_sift(
@@ -284,12 +307,14 @@ def main():
         assert scs_data["contact_sheet"]["count"] == 2
         assert scs_path.is_file()
 
-        # 11. Batch JSONL runs warm requests with per-line error isolation and preserves request id.
+        # 11. Batch JSONL runs warm requests with per-line error isolation, strict typing, and bounded lines.
         reqs = [
             {"id": "b1", "op": "stats"},
             {"id": "b2", "op": "search", "text": "governing law", "fields": "id,media", "limit": 5},
             {"id": "b3", "op": "inspect", "hit_id": "missing_id"},
             {"id": "b4", "op": "unknown_op"},
+            {"id": "b_bad_fields", "op": "search", "fields": 123},
+            {"id": "b_bad_limit", "op": "similar", "hit_id": photo_ids[0], "limit": "abc"},
         ]
         if models_available:
             reqs.append({"id": "b5", "op": "search", "visual": "Christmas tree", "fields": "id,score", "limit": 2})
@@ -297,19 +322,21 @@ def main():
             binary,
             ["--home", str(home), "batch", "--input", "-"],
             env=env,
-            stdin_text="\n".join(json.dumps(r) for r in reqs) + "\n",
+            stdin_text="\n".join(json.dumps(r) for r in reqs) + "\n" + ("x" * 17000) + "\n",
         )
         assert batch.returncode == 0, batch.stderr
         lines = [json.loads(line) for line in batch.stdout.strip().splitlines()]
         summary = lines[-1]
         assert summary["batch_complete"] is True
-        assert summary["processed"] == len(reqs)
-        assert summary["failed"] == 2
-        by_id = {x["id"]: x for x in lines[:-1]}
+        assert summary["processed"] == len(reqs) + 1
+        assert summary["failed"] == 5
+        by_id = {x["id"]: x for x in lines[:-1] if x.get("id") is not None}
         assert by_id["b1"]["ok"] is True and by_id["b1"]["result"]["assets"] == 4
         assert by_id["b2"]["ok"] is True and by_id["b2"]["result"]["total"] == 1
         assert by_id["b3"]["ok"] is False and by_id["b3"]["code"] == "NOT_FOUND"
         assert by_id["b4"]["ok"] is False and by_id["b4"]["code"] == "INVALID_ARGS"
+        assert by_id["b_bad_fields"]["ok"] is False and by_id["b_bad_fields"]["code"] == "INVALID_ARGS"
+        assert by_id["b_bad_limit"]["ok"] is False and by_id["b_bad_limit"]["code"] == "INVALID_ARGS"
         if models_available:
             assert by_id["b5"]["ok"] is True and len(by_id["b5"]["result"]["results"]) == 2
 
