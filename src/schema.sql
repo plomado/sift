@@ -5,11 +5,21 @@ CREATE TABLE assets(hash TEXT PRIMARY KEY, media TEXT,policy TEXT,captured TEXT,
 CREATE TABLE files(alias TEXT REFERENCES sources,path TEXT,stamp TEXT,hash TEXT,error TEXT,
     generation INTEGER,present INTEGER,PRIMARY KEY(alias,path));
 CREATE INDEX by_hash ON files(hash,present);
+CREATE TABLE observations(hash TEXT NOT NULL,alias TEXT NOT NULL REFERENCES sources,path TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('current','historical')),
+    first_seen TEXT NOT NULL,last_seen TEXT NOT NULL,last_generation INTEGER NOT NULL,
+    PRIMARY KEY(hash,alias,path));
+CREATE INDEX obs_by_hash ON observations(hash,status);
+CREATE INDEX obs_by_loc ON observations(alias,path,status);
+CREATE TABLE asset_attributes(hash TEXT NOT NULL REFERENCES assets,attribute TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('populated','not_applicable','failed')),
+    extractor TEXT NOT NULL,updated_at TEXT NOT NULL,detail TEXT,
+    PRIMARY KEY(hash,attribute));
 CREATE TABLE segments(id INTEGER PRIMARY KEY,hash TEXT REFERENCES assets,hit TEXT UNIQUE,
     locator TEXT,kinds TEXT,method TEXT,evidence TEXT,vector BLOB);
 CREATE INDEX parts ON segments(hash);
 CREATE VIRTUAL TABLE words USING fts5(body);
 CREATE TABLE revision(n INTEGER);
 INSERT INTO revision VALUES (0);
-PRAGMA user_version=1;
+PRAGMA user_version=2;
 COMMIT;

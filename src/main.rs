@@ -15,6 +15,7 @@ mod agent;
 mod http;
 mod ingest;
 mod query;
+mod storage;
 use query::Search;
 
 #[derive(clap::Args)]
@@ -27,14 +28,23 @@ struct SearchCli {
     /// Render up to 36 matched hits into one numbered contact-sheet PNG
     #[arg(long)]
     contact_sheet: Option<PathBuf>,
+    /// Include assets whose observations are historical (moved/replaced/pruned)
+    #[arg(long)]
+    include_historical: bool,
 }
 
 #[derive(Parser)]
 #[command(version, about = "Local search for photos, footage and documents")]
 struct Cli {
-    /// Private catalog directory, disjoint from source roots and checkout
+    /// Private catalog directory, disjoint from source roots and checkout (or subdir with --storage staged --allow-home-in-root)
     #[arg(long, global = true, env = "SIFT_HOME")]
     home: Option<PathBuf>,
+    /// Catalog storage backend: local WAL (default) or staged DELETE-mode snapshot
+    #[arg(long, global = true, value_enum, default_value_t = storage::StorageMode::Local, env = "SIFT_STORAGE")]
+    storage: storage::StorageMode,
+    /// Local 0700 working directory for --storage staged (defaults to ~/.local/share/plomado/sift-stage/<hash>)
+    #[arg(long, global = true, env = "SIFT_WORK_DIR")]
+    work_dir: Option<PathBuf>,
     /// Machine output (the default in this release; wraps guide when passed)
     #[arg(long, global = true)]
     json: bool,
@@ -63,6 +73,10 @@ enum Action {
     /// Return full evidence, resolved file paths, and vector availability for one hit
     Inspect {
         hit_id: String,
+    },
+    /// Look up content fingerprint by SHA-256 (or 8+ hex prefix) with current/historical locations and attributes
+    Asset {
+        sha: String,
     },
     Why {
         hit_id: String,
@@ -189,6 +203,76 @@ fn checkout_guard(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn migrate_v1_to_v2(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS observations(hash TEXT NOT NULL,alias TEXT NOT NULL REFERENCES sources,path TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('current','historical')),
+            first_seen TEXT NOT NULL,last_seen TEXT NOT NULL,last_generation INTEGER NOT NULL,
+            PRIMARY KEY(hash,alias,path));
+         CREATE INDEX IF NOT EXISTS obs_by_hash ON observations(hash,status);
+         CREATE INDEX IF NOT EXISTS obs_by_loc ON observations(alias,path,status);
+         CREATE TABLE IF NOT EXISTS asset_attributes(hash TEXT NOT NULL REFERENCES assets,attribute TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('populated','not_applicable','failed')),
+            extractor TEXT NOT NULL,updated_at TEXT NOT NULL,detail TEXT,
+            PRIMARY KEY(hash,attribute));",
+    )?;
+    let now = storage::now_iso();
+    tx.execute(
+        "INSERT OR IGNORE INTO observations(hash,alias,path,status,first_seen,last_seen,last_generation)
+         SELECT hash, alias, path, CASE WHEN present=1 THEN 'current' ELSE 'historical' END, ?1, ?1, generation
+         FROM files WHERE hash IS NOT NULL",
+        [&now],
+    )?;
+    let mut rows_out = Vec::new();
+    {
+        let mut st = tx.prepare("SELECT hash, media, policy FROM assets")?;
+        let mut rr = st.query([])?;
+        while let Some(r) = rr.next()? {
+            rows_out.push((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ));
+        }
+    }
+    for (hash, media, policy) in rows_out {
+        tx.execute(
+            "INSERT OR IGNORE INTO asset_attributes VALUES(?1,'metadata','populated','metadata-1',?2,NULL)",
+            params![hash, now],
+        )?;
+        let nat_status = if media == "document" {
+            "populated"
+        } else {
+            "not_applicable"
+        };
+        tx.execute(
+            "INSERT OR IGNORE INTO asset_attributes VALUES(?1,'native_text',?2,'extract-2',?3,NULL)",
+            params![hash, nat_status, now],
+        )?;
+        if policy.split(':').nth(1) == Some("true") {
+            tx.execute(
+                "INSERT OR IGNORE INTO asset_attributes VALUES(?1,'ocr','populated','tesseract-eng-1',?2,NULL)",
+                params![hash, now],
+            )?;
+        }
+        if policy.split(':').nth(2) == Some("true") {
+            let vis_status = if media == "photo" || media == "video" {
+                "populated"
+            } else {
+                "not_applicable"
+            };
+            tx.execute(
+                "INSERT OR IGNORE INTO asset_attributes VALUES(?1,'visual_embed',?2,'clip-vit-base-patch32-int8-6b7c523-pre1',?3,NULL)",
+                params![hash, vis_status, now],
+            )?;
+        }
+    }
+    tx.execute_batch("PRAGMA user_version=2;")?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn open(home: &Path, write: bool) -> Result<Connection> {
     let db = home.join("catalog.sqlite3");
     ensure!(!db.is_symlink(), "refusing symlink catalog");
@@ -202,7 +286,8 @@ fn open(home: &Path, write: bool) -> Result<Connection> {
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(
-        version == 1
+        version == 2
+            || version == 1
             || (version == 0 && write && scalar(&conn, "SELECT count(*) FROM sqlite_master")? == 0),
         "unsupported catalog schema"
     );
@@ -210,6 +295,8 @@ fn open(home: &Path, write: bool) -> Result<Connection> {
         conn.execute_batch("PRAGMA journal_mode=WAL;PRAGMA foreign_keys=ON;")?;
         if version == 0 {
             conn.execute_batch(include_str!("schema.sql"))?;
+        } else if version == 1 {
+            migrate_v1_to_v2(&conn)?;
         }
     }
     Ok(conn)
@@ -448,20 +535,28 @@ fn run_batch(c: &Connection, input: &str, worker: &mut Option<Worker>) -> Result
                 "examples" => agent::examples(),
                 "search" => {
                     let fields = opt_str(obj, "fields")?;
+                    let include_historical = match obj.remove("include_historical") {
+                        None | Some(Value::Null) => false,
+                        Some(Value::Bool(b)) => b,
+                        Some(_) => bail!("invalid: include_historical must be a boolean"),
+                    };
                     let q: Search = serde_json::from_value(Value::Object(obj.clone()))
                         .context("invalid search request")?;
                     if let Some(f) = fields {
-                        query::search_compact(c, &q, &f, worker)?
+                        let (v, _) =
+                            query::search_compact_with_ids(c, &q, &f, worker, include_historical)?;
+                        v
                     } else {
-                        query::search(c, &q, worker)?
+                        query::search_with_opts(c, &q, worker, include_historical)?
                     }
                 }
                 "inspect" => {
-                    let hid = obj
-                        .get("hit_id")
-                        .and_then(|v| v.as_str())
-                        .context("invalid: missing hit_id")?;
-                    query::inspect_full(c, hid)?
+                    let hid = opt_str(obj, "hit_id")?.context("invalid: missing hit_id")?;
+                    query::inspect_full(c, &hid)?
+                }
+                "asset" => {
+                    let sha = opt_str(obj, "sha")?.context("invalid: missing sha")?;
+                    query::asset(c, &sha)?
                 }
                 "why" => {
                     let hid = obj
@@ -543,19 +638,22 @@ fn run() -> Result<(Option<String>, Value, i32)> {
         }
         _ => {}
     }
-    let home = canonical_new(
-        &cli.home
-            .or_else(|| {
-                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/plomado/sift"))
-            })
-            .context("specify --home")?,
-    )?;
+    let home_raw = cli
+        .home
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/plomado/sift"))
+        })
+        .context("specify --home")?;
+    let home = canonical_new(&home_raw)?;
     checkout_guard(&home)?;
     if let Action::Index(opts) = cli.command {
-        let (v, code) = ingest::index(&home, opts)?;
+        let (v, code) =
+            ingest::index(&home_raw, &home, opts, cli.storage, cli.work_dir.as_deref())?;
         return Ok((None, v, code));
     }
-    let c = open(&home, false)?;
+    let read_dir =
+        storage::resolve_read_db_dir(&home_raw, &home, cli.storage, cli.work_dir.as_deref())?;
+    let c = open(&read_dir, false)?;
     c.execute_batch("BEGIN")?;
     let mut worker: Option<Worker> = None;
     let value = match cli.command {
@@ -564,9 +662,15 @@ fn run() -> Result<(Option<String>, Value, i32)> {
         Action::Duplicates => query::duplicates(&c)?,
         Action::Search(sc) => {
             let (mut res, matched_ids) = if let Some(spec) = &sc.fields {
-                query::search_compact_with_ids(&c, &sc.query, spec, &mut worker)?
+                query::search_compact_with_ids(
+                    &c,
+                    &sc.query,
+                    spec,
+                    &mut worker,
+                    sc.include_historical,
+                )?
             } else {
-                let v = query::search(&c, &sc.query, &mut worker)?;
+                let v = query::search_with_opts(&c, &sc.query, &mut worker, sc.include_historical)?;
                 let ids: Vec<String> = v["hits"]
                     .as_array()
                     .map(|a| {
@@ -589,6 +693,7 @@ fn run() -> Result<(Option<String>, Value, i32)> {
             res
         }
         Action::Inspect { hit_id } => query::inspect_full(&c, &hit_id)?,
+        Action::Asset { sha } => query::asset(&c, &sha)?,
         Action::Why { hit_id } => query::inspect(&c, &hit_id, None)?,
         Action::Nearby { hit_id, seconds } => query::inspect(&c, &hit_id, Some(seconds))?,
         Action::Similar {
@@ -613,7 +718,7 @@ fn run() -> Result<(Option<String>, Value, i32)> {
         Action::Batch { input } => run_batch(&c, &input, &mut worker)?,
         Action::Serve { port } => {
             drop(c);
-            http::serve(&home, port)?;
+            http::serve(&read_dir, port)?;
             Value::Null
         }
         _ => unreachable!(),
@@ -656,8 +761,57 @@ mod tests {
     fn new_catalog_has_fts_and_revision() {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(include_str!("schema.sql")).unwrap();
-        assert_eq!(scalar(&c, "PRAGMA user_version").unwrap(), 1);
+        assert_eq!(scalar(&c, "PRAGMA user_version").unwrap(), 2);
         assert_eq!(scalar(&c, "SELECT n FROM revision").unwrap(), 0);
         assert_eq!(scalar(&c, "SELECT count(*) FROM words").unwrap(), 0);
+        assert_eq!(scalar(&c, "SELECT count(*) FROM observations").unwrap(), 0);
+        assert_eq!(
+            scalar(&c, "SELECT count(*) FROM asset_attributes").unwrap(),
+            0
+        );
+    }
+    #[test]
+    fn migrates_v1_catalog_to_v2() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE sources(alias TEXT PRIMARY KEY,root TEXT UNIQUE NOT NULL,device TEXT NOT NULL,running INTEGER NOT NULL,last_complete TEXT,report TEXT);
+             CREATE TABLE assets(hash TEXT PRIMARY KEY,media TEXT,policy TEXT,captured TEXT,lat REAL,lon REAL);
+             CREATE TABLE files(alias TEXT REFERENCES sources,path TEXT,stamp TEXT,hash TEXT,error TEXT,generation INTEGER,present INTEGER,PRIMARY KEY(alias,path));
+             CREATE TABLE segments(id INTEGER PRIMARY KEY,hash TEXT REFERENCES assets,hit TEXT UNIQUE,locator TEXT,kinds TEXT,method TEXT,evidence TEXT,vector BLOB);
+             CREATE VIRTUAL TABLE words USING fts5(body);
+             CREATE TABLE revision(n INTEGER); INSERT INTO revision VALUES (3);
+             INSERT INTO sources VALUES('fam','/tmp/src','1:2',0,NULL,'{}');
+             INSERT INTO assets VALUES('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','photo','extract-2:true:true:5000',NULL,NULL,NULL);
+             INSERT INTO files VALUES('fam','a.jpg','s','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',NULL,1,1);
+             INSERT INTO files VALUES('fam','old.jpg','s','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',NULL,1,0);
+             PRAGMA user_version=1;",
+        )
+        .unwrap();
+        migrate_v1_to_v2(&c).unwrap();
+        assert_eq!(scalar(&c, "PRAGMA user_version").unwrap(), 2);
+        assert_eq!(
+            scalar(
+                &c,
+                "SELECT count(*) FROM observations WHERE status='current'"
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            scalar(
+                &c,
+                "SELECT count(*) FROM observations WHERE status='historical'"
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            scalar(
+                &c,
+                "SELECT count(*) FROM asset_attributes WHERE status='populated'"
+            )
+            .unwrap(),
+            3
+        );
     }
 }

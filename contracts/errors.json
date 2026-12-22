@@ -9,6 +9,13 @@
   },
   "codes": [
     {
+      "code": "ATTRIBUTE_UNSUPPORTED",
+      "exit_code": 3,
+      "recoverable": true,
+      "match": "is not implemented in this local preview",
+      "suggested_command": "sift capabilities"
+    },
+    {
       "code": "MODEL_MISSING",
       "exit_code": 3,
       "recoverable": true,
@@ -49,6 +56,20 @@
       "recoverable": true,
       "match": "invalid",
       "suggested_command": "sift schema"
+    },
+    {
+      "code": "CATALOG_LOCKED",
+      "exit_code": 1,
+      "recoverable": true,
+      "match": "catalog_locked",
+      "suggested_command": "Confirm no other writer is active before removing stale sift.lock"
+    },
+    {
+      "code": "CATALOG_CORRUPT",
+      "exit_code": 1,
+      "recoverable": false,
+      "match": "catalog_corrupt",
+      "suggested_command": "sift doctor"
     },
     {
       "code": "BOUNDARY_VIOLATION",

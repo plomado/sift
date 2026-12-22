@@ -89,7 +89,10 @@ pub fn status(c: &Connection) -> Result<Value> {
         partial |= running
             || !available
             || counts["failed"].as_u64().unwrap_or(0) > 0
-            || counts["unsupported"].as_u64().unwrap_or(0) > 0;
+            || counts["unsupported"].as_u64().unwrap_or(0) > 0
+            || counts["filtered_out"].as_u64().unwrap_or(0) > 0
+            || counts["deferred"].as_u64().unwrap_or(0) > 0
+            || counts["partial"].as_u64().unwrap_or(0) > 0;
         list.push(json!({"alias":name,"available":available,"last_complete":last,"counts":counts}));
     }
     let mut capabilities = vec!["native_text", "metadata"];
@@ -185,7 +188,16 @@ struct SearchOutcome {
 }
 
 pub fn search(c: &Connection, q: &Search, worker: &mut Option<Worker>) -> Result<Value> {
-    let out = search_inner(c, q, worker)?;
+    search_with_opts(c, q, worker, false)
+}
+
+pub fn search_with_opts(
+    c: &Connection,
+    q: &Search,
+    worker: &mut Option<Worker>,
+    include_historical: bool,
+) -> Result<Value> {
+    let out = search_inner(c, q, worker, include_historical)?;
     Ok(json!({
         "coverage": out.info["coverage"],
         "snapshot": out.info["snapshot"],
@@ -195,24 +207,15 @@ pub fn search(c: &Connection, q: &Search, worker: &mut Option<Worker>) -> Result
     }))
 }
 
-pub fn search_compact(
-    c: &Connection,
-    q: &Search,
-    fields_spec: &str,
-    worker: &mut Option<Worker>,
-) -> Result<Value> {
-    let (v, _) = search_compact_with_ids(c, q, fields_spec, worker)?;
-    Ok(v)
-}
-
 pub fn search_compact_with_ids(
     c: &Connection,
     q: &Search,
     fields_spec: &str,
     worker: &mut Option<Worker>,
+    include_historical: bool,
 ) -> Result<(Value, Vec<String>)> {
     let fields = parse_fields(fields_spec)?;
-    let out = search_inner(c, q, worker)?;
+    let out = search_inner(c, q, worker, include_historical)?;
     let vec_map = vector_presence(c, &out.hits)?;
     let ids: Vec<String> = out
         .hits
@@ -244,7 +247,12 @@ pub fn search_compact_with_ids(
     ))
 }
 
-fn search_inner(c: &Connection, q: &Search, worker: &mut Option<Worker>) -> Result<SearchOutcome> {
+fn search_inner(
+    c: &Connection,
+    q: &Search,
+    worker: &mut Option<Worker>,
+    include_historical: bool,
+) -> Result<SearchOutcome> {
     validate(q)?;
     let info = status(c)?;
     let mut warnings = vec![];
@@ -284,7 +292,7 @@ fn search_inner(c: &Connection, q: &Search, worker: &mut Option<Worker>) -> Resu
     } else {
         0
     };
-    let mut hits = select(c, q, &vector, None, None)?;
+    let mut hits = select(c, q, &vector, None, None, include_historical)?;
     let total = hits.len();
     let limit = q.limit.unwrap_or(25);
     ensure!(offset <= total, "invalid offset");
@@ -444,6 +452,223 @@ fn source_root_map(c: &Connection) -> Result<std::collections::HashMap<String, S
     Ok(map)
 }
 
+pub fn has_table(c: &Connection, name: &str) -> bool {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [name],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|v| v == 1)
+    .unwrap_or(false)
+}
+
+fn asset_locations(c: &Connection, hash: &str) -> Result<Value> {
+    let roots = source_root_map(c)?;
+    let avail = sources(c)?;
+    let mut current = Vec::new();
+    let mut historical = Vec::new();
+    if has_table(c, "observations") {
+        let mut st = c.prepare(
+            "SELECT alias, path, status, first_seen, last_seen, last_generation
+             FROM observations WHERE hash=?1 ORDER BY status ASC, alias ASC, path ASC",
+        )?;
+        let mut rows = st.query([hash])?;
+        while let Some(r) = rows.next()? {
+            let alias: String = r.get(0)?;
+            let rel: String = r.get(1)?;
+            let status: String = r.get(2)?;
+            let first_seen: String = r.get(3)?;
+            let last_seen: String = r.get(4)?;
+            let gen: i64 = r.get(5)?;
+            let ok = avail.iter().any(|(a, ok)| a == &alias && *ok);
+            let abs = roots.get(&alias).map(|rt| Path::new(rt).join(&rel));
+            let entry = json!({
+                "alias": alias,
+                "path": rel,
+                "absolute_path": abs,
+                "available": ok,
+                "status": status,
+                "first_seen": first_seen,
+                "last_seen": last_seen,
+                "last_generation": gen
+            });
+            if status == "current" {
+                current.push(entry);
+            } else {
+                historical.push(entry);
+            }
+        }
+    } else {
+        let mut st = c.prepare(
+            "SELECT alias, path, present, generation FROM files WHERE hash=?1 ORDER BY alias, path",
+        )?;
+        let mut rows = st.query([hash])?;
+        while let Some(r) = rows.next()? {
+            let alias: String = r.get(0)?;
+            let rel: String = r.get(1)?;
+            let present: i64 = r.get(2)?;
+            let gen: i64 = r.get(3)?;
+            let ok = avail.iter().any(|(a, ok)| a == &alias && *ok);
+            let abs = roots.get(&alias).map(|rt| Path::new(rt).join(&rel));
+            let status = if present == 1 {
+                "current"
+            } else {
+                "historical"
+            };
+            let entry = json!({
+                "alias": alias,
+                "path": rel,
+                "absolute_path": abs,
+                "available": ok,
+                "status": status,
+                "first_seen": null,
+                "last_seen": null,
+                "last_generation": gen
+            });
+            if present == 1 {
+                current.push(entry);
+            } else {
+                historical.push(entry);
+            }
+        }
+    }
+    Ok(json!({ "current": current, "historical": historical }))
+}
+
+fn asset_attributes_value(c: &Connection, hash: &str) -> Result<Value> {
+    let mut populated = Vec::new();
+    let mut all = serde_json::Map::new();
+    if has_table(c, "asset_attributes") {
+        let mut st = c.prepare(
+            "SELECT attribute, status, extractor, updated_at, detail
+             FROM asset_attributes WHERE hash=?1 ORDER BY attribute",
+        )?;
+        let mut rows = st.query([hash])?;
+        while let Some(r) = rows.next()? {
+            let attr: String = r.get(0)?;
+            let status: String = r.get(1)?;
+            let extractor: String = r.get(2)?;
+            let updated_at: String = r.get(3)?;
+            let detail: Option<String> = r.get(4)?;
+            if status == "populated" {
+                populated.push(Value::String(attr.clone()));
+            }
+            all.insert(
+                attr,
+                json!({
+                    "status": status,
+                    "extractor": extractor,
+                    "updated_at": updated_at,
+                    "detail": detail
+                }),
+            );
+        }
+    } else {
+        let policy: Option<String> = c
+            .query_row("SELECT policy FROM assets WHERE hash=?1", [hash], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if let Some(p) = policy {
+            populated.push(json!("metadata"));
+            populated.push(json!("native_text"));
+            all.insert(
+                "metadata".into(),
+                json!({"status": "populated", "extractor": "metadata-1"}),
+            );
+            all.insert(
+                "native_text".into(),
+                json!({"status": "populated", "extractor": "extract-2"}),
+            );
+            if p.split(':').nth(1) == Some("true") {
+                populated.push(json!("ocr"));
+                all.insert(
+                    "ocr".into(),
+                    json!({"status": "populated", "extractor": "tesseract-eng-1"}),
+                );
+            }
+            if p.split(':').nth(2) == Some("true") {
+                populated.push(json!("visual_embed"));
+                all.insert("visual_embed".into(), json!({"status": "populated", "extractor": "clip-vit-base-patch32-int8-6b7c523-pre1"}));
+            }
+        }
+    }
+    Ok(json!({ "populated": populated, "details": all }))
+}
+
+pub fn asset(c: &Connection, sha_or_prefix: &str) -> Result<Value> {
+    let key = sha_or_prefix.trim().to_ascii_lowercase();
+    ensure!(
+        key.len() >= 8 && key.len() <= 64 && key.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid: supply an 8..=64 hex character SHA-256 or prefix"
+    );
+    let mut matches: Vec<String> = Vec::new();
+    let mut st = if key.len() == 64 {
+        c.prepare("SELECT hash FROM assets WHERE hash=?1")?
+    } else {
+        c.prepare("SELECT hash FROM assets WHERE hash LIKE ?1 ORDER BY hash LIMIT 2")?
+    };
+    let param = if key.len() == 64 {
+        key.clone()
+    } else {
+        format!("{key}%")
+    };
+    let mut rows = st.query([param])?;
+    while let Some(r) = rows.next()? {
+        matches.push(r.get(0)?);
+    }
+    ensure!(!matches.is_empty(), "not_found");
+    ensure!(matches.len() == 1, "invalid: ambiguous sha prefix");
+    let hash = matches.remove(0);
+
+    let (media, policy, captured, lat, lon): (
+        String,
+        String,
+        Option<String>,
+        Option<f64>,
+        Option<f64>,
+    ) = c.query_row(
+        "SELECT media, policy, captured, lat, lon FROM assets WHERE hash=?1",
+        [&hash],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    let gps = match (lat, lon) {
+        (Some(a), Some(b)) => json!([a, b]),
+        _ => Value::Null,
+    };
+    let mut segments = Vec::new();
+    let mut sst = c.prepare(
+        "SELECT hit, locator, kinds, method, vector IS NOT NULL FROM segments WHERE hash=?1 ORDER BY id",
+    )?;
+    let mut srows = sst.query([&hash])?;
+    while let Some(r) = srows.next()? {
+        let hit: String = r.get(0)?;
+        let loc: Value = serde_json::from_str(&r.get::<_, String>(1)?)?;
+        let kinds: Value = serde_json::from_str(&r.get::<_, String>(2)?)?;
+        let method: String = r.get(3)?;
+        let has_vector: bool = r.get::<_, i64>(4)? == 1;
+        segments.push(json!({
+            "hit_id": hit,
+            "locator": loc,
+            "kinds": kinds,
+            "method": method,
+            "has_vector": has_vector
+        }));
+    }
+    let locations = asset_locations(c, &hash)?;
+    let attributes = asset_attributes_value(c, &hash)?;
+    Ok(json!({
+        "asset_id": hash,
+        "media": media,
+        "policy": policy,
+        "captured_at": captured,
+        "gps": gps,
+        "attributes": attributes,
+        "locations": locations,
+        "segments": segments
+    }))
+}
+
 pub fn inspect_full(c: &Connection, id: &str) -> Result<Value> {
     let mut v = inspect(c, id, None)?;
     let roots = source_root_map(c)?;
@@ -474,6 +699,10 @@ pub fn inspect_full(c: &Connection, id: &str) -> Result<Value> {
         .unwrap_or(false);
     v["resolved_paths"] = Value::Array(resolved);
     v["has_vector"] = Value::Bool(has_vector);
+    if let Some(hash) = v["hit"]["asset_id"].as_str().map(str::to_string) {
+        v["locations"] = asset_locations(c, &hash)?;
+        v["attributes"] = asset_attributes_value(c, &hash)?;
+    }
     Ok(v)
 }
 
@@ -516,7 +745,7 @@ pub fn similar(
         limit: Some(limit),
         ..Search::default()
     };
-    let mut hits = select(c, &q, &vec, None, None)?;
+    let mut hits = select(c, &q, &vec, None, None, false)?;
     hits.retain(|h| h["hit_id"] != id);
     let total = hits.len();
     hits.truncate(limit);
@@ -560,7 +789,7 @@ pub fn resolve_contact_sheet_items(c: &Connection, ids: &[String]) -> Result<Vec
     for (idx, raw_id) in ids.iter().enumerate() {
         let id = raw_id.trim();
         ensure!(!id.is_empty() && !id.contains('\0'), "invalid hit_id");
-        let base = select(c, &Search::default(), &[], Some(id), None)?
+        let base = select(c, &Search::default(), &[], Some(id), None, false)?
             .pop()
             .context("not_found")?;
         let media = base["media"].as_str().unwrap_or("document");
@@ -613,7 +842,7 @@ pub fn resolve_contact_sheet_items(c: &Connection, ids: &[String]) -> Result<Vec
 }
 
 pub fn inspect(c: &Connection, id: &str, seconds: Option<u32>) -> Result<Value> {
-    let base = select(c, &Search::default(), &[], Some(id), None)?
+    let base = select(c, &Search::default(), &[], Some(id), None, true)?
         .pop()
         .context("not_found")?;
     if let Some(n) = seconds {
@@ -622,7 +851,7 @@ pub fn inspect(c: &Connection, id: &str, seconds: Option<u32>) -> Result<Value> 
             base["locator"]["at_ms"].is_number() || base["captured_at"].is_string(),
             "capability_unavailable: no timestamp"
         );
-        let mut hits = select(c, &Search::default(), &[], None, Some((&base, n)))?;
+        let mut hits = select(c, &Search::default(), &[], None, Some((&base, n)), false)?;
         hits.retain(|h| h["hit_id"] != id);
         hits.reverse();
         let info = status(c)?;
@@ -645,17 +874,64 @@ fn select(
     vec: &[f32],
     id: Option<&str>,
     nearby: Option<(&Value, u32)>,
+    include_historical: bool,
 ) -> Result<Vec<Value>> {
-    let mut stmt=c.prepare("SELECT f.hash,f.alias,f.path FROM files f WHERE f.present=1 AND f.error IS NULL AND (?1 IS NULL OR f.alias=?1) ORDER BY f.alias,f.path")?;
     let avail = sources(c)?;
     let mut refs = std::collections::HashMap::<String, Vec<Value>>::new();
-    let mut rr = stmt.query([&q.source])?;
-    while let Some(r) = rr.next()? {
-        let alias = r.get::<_, String>(1)?;
-        let ok = avail.iter().any(|(a, ok)| a == &alias && *ok);
-        refs.entry(r.get(0)?)
-            .or_default()
-            .push(json!({"alias":alias,"path":r.get::<_,String>(2)?,"available":ok}));
+    if include_historical && has_table(c, "observations") {
+        let mut stmt = c.prepare(
+            "SELECT o.hash, o.alias, o.path, o.status FROM observations o
+             WHERE (?1 IS NULL OR o.alias=?1) ORDER BY o.status ASC, o.alias, o.path",
+        )?;
+        let mut rr = stmt.query([&q.source])?;
+        while let Some(r) = rr.next()? {
+            let alias = r.get::<_, String>(1)?;
+            let status = r.get::<_, String>(3)?;
+            let ok = avail.iter().any(|(a, ok)| a == &alias && *ok) && status == "current";
+            refs.entry(r.get(0)?).or_default().push(json!({
+                "alias": alias,
+                "path": r.get::<_, String>(2)?,
+                "available": ok,
+                "observation_status": status
+            }));
+        }
+    } else if include_historical {
+        let mut stmt = c.prepare(
+            "SELECT f.hash, f.alias, f.path, f.present FROM files f
+             WHERE f.error IS NULL AND f.hash IS NOT NULL AND (?1 IS NULL OR f.alias=?1)
+             ORDER BY f.present DESC, f.alias, f.path",
+        )?;
+        let mut rr = stmt.query([&q.source])?;
+        while let Some(r) = rr.next()? {
+            let alias = r.get::<_, String>(1)?;
+            let present: i64 = r.get(3)?;
+            let status = if present == 1 {
+                "current"
+            } else {
+                "historical"
+            };
+            let ok = avail.iter().any(|(a, ok)| a == &alias && *ok) && present == 1;
+            refs.entry(r.get(0)?).or_default().push(json!({
+                "alias": alias,
+                "path": r.get::<_, String>(2)?,
+                "available": ok,
+                "observation_status": status
+            }));
+        }
+    } else {
+        let mut stmt = c.prepare(
+            "SELECT f.hash,f.alias,f.path FROM files f WHERE f.present=1 AND f.error IS NULL AND (?1 IS NULL OR f.alias=?1) ORDER BY f.alias,f.path",
+        )?;
+        let mut rr = stmt.query([&q.source])?;
+        while let Some(r) = rr.next()? {
+            let alias = r.get::<_, String>(1)?;
+            let ok = avail.iter().any(|(a, ok)| a == &alias && *ok);
+            refs.entry(r.get(0)?).or_default().push(json!({
+                "alias": alias,
+                "path": r.get::<_, String>(2)?,
+                "available": ok
+            }));
+        }
     }
     let phrase = q
         .text

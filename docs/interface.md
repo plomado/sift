@@ -32,13 +32,28 @@ Machine-readable contracts live in [cli.json](../contracts/cli.json) and [errors
 | `sift schema` | Emit embedded `contracts/cli.json` and `contracts/errors.json`. |
 | `sift examples` | Return copy-paste workflows and JSONL batch examples. |
 | `sift stats` | Summarize counts by media/kind, vectors, OCR, date range, GPS, and duplicate groups. |
-| `sift search [filters] --fields CSV [--contact-sheet OUT.png]` | Compact column-aligned rows (`total`, `fields`, `results`) and optional numbered sheet (up to 36 hits). Omitting `--fields` preserves the full `hits` schema. |
-| `sift inspect <hit_id>` | Return full evidence, `resolved_paths`, and `has_vector`. |
+| `sift search [filters] --fields CSV [--contact-sheet OUT.png] [--include-historical]` | Compact column-aligned rows (`total`, `fields`, `results`) and optional numbered sheet (up to 36 hits). `--include-historical` also surfaces moved/replaced/pruned observations. Omitting `--fields` preserves the full `hits` schema. |
+| `sift inspect <hit_id>` | Return full evidence, `resolved_paths`, `locations` (`current` / `historical`), `attributes`, and `has_vector`. |
+| `sift asset <sha256_or_prefix>` | Look up a content fingerprint by SHA-256 (or 8+ hex prefix) with `attributes`, `locations` (`current` / `historical`), and `segments`. |
 | `sift similar <hit_id> [--limit N] [--media M] [--fields CSV]` | Rank visual neighbors from stored CLIP vectors with zero Python worker startup. |
 | `sift contact-sheet --ids ID1,... --out OUT.png [--cols 6] [--thumb 240]` | Render 1–36 numbered thumbnails into one atomic PNG outside source roots and checkout. |
 | `sift batch --input <PATH|->` | Run up to 500 JSONL requests against one warm catalog snapshot and Python worker with per-line error isolation. |
 
-Errors write self-correcting JSON (`ok`, `code`, `error`, `recoverable`, `suggested_command`) to stderr with exit codes `1` (runtime/catalog/not_found/boundary), `2` (invalid input), and `3` (capability unavailable).
+## SHA-first identity, selectable attributes, and staged catalogs (schema v2)
+
+- **Content fingerprint & observations:** Each unique file's SHA-256 is its primary `asset_id`. Copies share one SHA across multiple `current` observations; editing a file creates a new SHA and transitions the previous SHA's observation at that path to `historical`. `observations` records `first_seen`, `last_seen`, `last_generation`, and `status` (`current` | `historical`).
+- **Folder or specific files & partial size-ordered indexing:** `sift index` accepts a folder (`--root <DIR>`) or repeatable `--file <PATH>` (and a single positional regular file). `--min-size`, `--sort <name|size-desc|size-asc>`, `--max-files`, `--no-prune`, and `--file` automatically run in **partial mode**: unscanned files are never marked absent/historical, `sources.last_complete` is untouched, and `status.coverage` reports `"partial"`. `--dry-run` returns `selected_preview` (up to 50 entries).
+- **Selectable attributes (not layers):** `--attributes <CSV>` selects which local offline attributes to populate per SHA. Enriching an existing SHA preserves previously populated attributes.
+  - **Implemented (local offline only):** `metadata`, `native_text`, `ocr`, `visual_embed` (aliases: `visual`, `embed`).
+  - **Planned / unsupported (fail cleanly with exit `3` / `ATTRIBUTE_UNSUPPORTED`, no cloud calls):** `objects`, `summary_plain`, `summary_deep`, `transcript`.
+- **Staged share-home catalogs (`--storage staged`):**
+  - Default `--storage local` keeps the existing safeguards (`0700` owner-only home, disjoint from `--root`, live local SQLite WAL).
+  - `--storage staged` builds and updates SQLite **only** in a local `0700` `--work-dir` (default `~/.local/share/plomado/sift-stage/<sha256-16>`), checkpoints to `PRAGMA journal_mode=DELETE`, runs `PRAGMA integrity_check`, and atomically publishes a single `catalog.sqlite3` plus SHA-256 manifest (`sift-staged.json`) with **zero `-wal`/`-shm` sidecars** on the share. Reads verify `sift-staged.json` and sync/reuse a local `0700` `read-cache`.
+  - `--allow-home-in-root` requires `--storage staged`, requires `--home` to be a proper subdirectory strictly inside `--root`, refuses non-Sift entries inside `--home`, and excludes `--home` from traversal.
+  - **Honest limits:** Single-writer only (`O_EXCL` `sift.lock` prevents accidental concurrent staged runs, not multi-host SMB advisory locking guarantees); share permissions are not guaranteed `0700` (emits `shared_home_non_0700_rely_on_share_acls` warning — rely on share ACLs); live SMB dialect behavior remains unverified until an explicit pilot run.
+- **Schema v1 → v2 migration & rollback:** Opening a v1 catalog for write runs an in-transaction forward migration creating `observations` and `asset_attributes`, backfilling from `files` and `assets`, and setting `PRAGMA user_version=2`. Read-only opens remain compatible with v1 catalogs. To roll back, restore the stopped catalog directory from a backup taken before upgrading.
+
+Errors write self-correcting JSON (`ok`, `code`, `error`, `recoverable`, `suggested_command`) to stderr with exit codes `1` (runtime/catalog/not_found/boundary/locked/corrupt), `2` (invalid input), and `3` (capability unavailable).
 
 ## Search correspondence
 

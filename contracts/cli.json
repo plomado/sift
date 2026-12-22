@@ -7,7 +7,19 @@
       "name": "--home",
       "env": "SIFT_HOME",
       "type": "path",
-      "description": "Private catalog directory, disjoint from source roots and checkout"
+      "description": "Private catalog directory, disjoint from source roots and checkout (or dedicated proper subdir with --storage staged --allow-home-in-root)"
+    },
+    {
+      "name": "--storage",
+      "env": "SIFT_STORAGE",
+      "type": "enum(local|staged)",
+      "description": "Catalog backend: local WAL (default) or staged single-writer DELETE-mode SQLite snapshot"
+    },
+    {
+      "name": "--work-dir",
+      "env": "SIFT_WORK_DIR",
+      "type": "path",
+      "description": "Local 0700 working and read-cache directory for --storage staged"
     },
     {
       "name": "--json",
@@ -21,6 +33,11 @@
     "2": "invalid_input",
     "3": "capability_unavailable"
   },
+  "storage_modes": ["local", "staged"],
+  "attributes": {
+    "implemented": ["metadata", "native_text", "ocr", "visual_embed"],
+    "unsupported": ["objects", "summary_plain", "summary_deep", "transcript"]
+  },
   "commands": [
     {
       "name": "guide",
@@ -32,7 +49,7 @@
     {
       "name": "capabilities",
       "needs_catalog": false,
-      "summary": "Report worker/OCR/visual availability, media types, limits, and commands",
+      "summary": "Report worker/OCR/visual availability, implemented/unsupported attributes, limits, and commands",
       "args": [],
       "output": "json"
     },
@@ -60,14 +77,21 @@
     {
       "name": "index",
       "needs_catalog": false,
-      "summary": "Index one explicit source directory read-only; reuse flags to resume",
+      "summary": "Index an explicit directory or specific --file inputs read-only; partial scans never prune unscanned files",
       "args": [
         "--source <ALIAS>",
-        "--root <DIR> | <DIR>",
+        "--root <DIR> | <DIR_OR_FILE>",
+        "--file <PATH> (repeatable)",
         "--dry-run",
         "--verify",
         "--ocr",
         "--embed",
+        "--attributes <CSV>",
+        "--min-size <BYTES|K|M|G|KB|MB|GB|KiB|MiB|GiB>",
+        "--sort <name|size-desc|size-asc>",
+        "--max-files <1..1000000>",
+        "--no-prune",
+        "--allow-home-in-root",
         "--stride-ms <100..3600000>"
       ],
       "output": "json"
@@ -82,7 +106,7 @@
     {
       "name": "stats",
       "needs_catalog": true,
-      "summary": "Summarize asset counts by media/kind, vectors, OCR, date range, GPS, duplicates",
+      "summary": "Summarize asset counts by media/kind/attribute, observations (current/historical), vectors, OCR, date range, GPS, duplicates",
       "args": [],
       "output": "json"
     },
@@ -96,7 +120,7 @@
     {
       "name": "search",
       "needs_catalog": true,
-      "summary": "Search catalog by text, visual prompt, theme, kind, media, source, date, GPS, or cursor",
+      "summary": "Search catalog by text, visual prompt, theme, kind, media, source, date, GPS, historical observations, or cursor",
       "args": [
         "--text <PHRASE>",
         "--visual <PROMPT>",
@@ -111,7 +135,8 @@
         "--limit <1..100>",
         "--cursor <TOKEN>",
         "--fields <CSV>",
-        "--contact-sheet <OUT_PNG>"
+        "--contact-sheet <OUT_PNG>",
+        "--include-historical"
       ],
       "compact_fields": [
         "id",
@@ -139,8 +164,15 @@
     {
       "name": "inspect",
       "needs_catalog": true,
-      "summary": "Return full hit evidence, resolved file paths, and vector availability",
+      "summary": "Return full evidence, resolved paths, current/historical locations, attributes, and vector availability",
       "args": ["<HIT_ID>"],
+      "output": "json"
+    },
+    {
+      "name": "asset",
+      "needs_catalog": true,
+      "summary": "Look up content fingerprint by SHA-256 (or 8+ hex prefix) with attributes, current/historical locations, and segments",
+      "args": ["<SHA256_OR_PREFIX>"],
       "output": "json"
     },
     {
@@ -187,6 +219,7 @@
         "duplicates",
         "search",
         "inspect",
+        "asset",
         "why",
         "nearby",
         "similar",
@@ -210,6 +243,7 @@
     "max_contact_sheet_cols": 12,
     "min_contact_sheet_thumb": 64,
     "max_contact_sheet_thumb": 512,
-    "max_batch_lines": 500
+    "max_batch_lines": 500,
+    "max_batch_line_bytes": 16384
   }
 }

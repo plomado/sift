@@ -263,7 +263,7 @@ def meta(im):
     return captured, gps
 
 
-def extract(path, media, ocr, embed, stride):
+def extract(path, media, ocr, embed, stride, native_text=True):
     parts = []
     captured = gps = None
 
@@ -313,6 +313,9 @@ def extract(path, media, ocr, embed, stride):
                     im = im.rotate(rotation, expand=True)
                 frame(im, dict(type="frame", at_ms=at, stride_ms=stride))
                 due = (at // stride + 1) * stride
+    elif not native_text and not ocr:
+        # Metadata-only pass for documents: skip text/OCR extraction cleanly.
+        parts.append(segment(dict(type="document"), "", "metadata"))
     elif path.suffix.lower() == ".pdf":
         import pypdfium2 as pdf
 
@@ -321,8 +324,8 @@ def extract(path, media, ocr, embed, stride):
                 raise ValueError("page_limit")
             for n in range(len(doc)):
                 page = doc[n]
-                text = page.get_textpage().get_text_range()
-                method = "native_text"
+                text = page.get_textpage().get_text_range() if native_text else ""
+                method = "native_text" if native_text else "metadata"
                 if not text.strip() and ocr:
                     scale = min(2.5, 2200 / max(page.get_size()))
                     text = recognize(page.render(scale=scale).to_pil())
@@ -535,7 +538,14 @@ def dispatch(r):
             encode("probe")
             session("text")
         return VERSION
-    return extract(Path(r["path"]), r["media"], r["ocr"], r["embed"], r["stride"])
+    return extract(
+        Path(r["path"]),
+        r["media"],
+        r["ocr"],
+        r["embed"],
+        r["stride"],
+        bool(r.get("native_text", True)),
+    )
 
 
 for line in sys.stdin:

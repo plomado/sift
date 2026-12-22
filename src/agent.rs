@@ -5,46 +5,48 @@ pub const CLI_CONTRACT: &str = include_str!("../contracts/cli.json");
 pub const ERRORS_CONTRACT: &str = include_str!("../contracts/errors.json");
 
 pub const GUIDE_TEXT: &str = r#"Sift — Agent-Native Local Search (photos, videos, documents)
-Originals are read-only and never modified. Keep --home and output PNGs outside source roots and repo checkouts. Never point Sift at a live Photos library.
+Originals are read-only and never modified. SHA-256 is the content fingerprint (asset_id); file paths are observations (current vs historical). Keep local catalogs and contact sheets outside source roots and repo checkouts. Never point Sift at a live Photos library.
 
 DISCOVER (no catalog needed)
   sift guide          This manual (<1,000 tokens)
-  sift capabilities   Check worker/OCR/visual models, limits, supported media
+  sift capabilities   Check worker/OCR/visual models, attributes, limits
   sift schema         Machine-readable cli.json + errors.json contracts
   sift examples       Copy-paste JSON and batch workflows
   sift doctor         Probe Python worker, Tesseract OCR, ONNX models
 
 UNDERSTAND A CATALOG
   sift status         Snapshot rev, source coverage, capabilities
-  sift stats          Counts by media/kind, vectors, OCR, date range, GPS, dupes
+  sift stats          Counts by media/kind/attribute, observations, vectors, dates, GPS
   sift duplicates     Identical active files grouped by SHA-256 asset_id
 
-INDEX (explicit directory only; safe to re-run)
-  sift --home <STATE> index --source <ALIAS> --root <DIR> [--ocr] [--embed] [--dry-run] [--verify]
+INDEX (explicit folder or --file; safe to resume; partial scans never prune)
+  sift --home <STATE> index --source <ALIAS> --root <DIR> [--attributes metadata,native_text,ocr,visual_embed]
+  sift --home <STATE> index --source <ALIAS> --root <DIR> --min-size 1M --sort size-desc --max-files 5 --dry-run
+  sift --home <STATE> index --source <ALIAS> --file <PATH> [--file <PATH>...] [--root <DIR>] --no-prune
+  Staged snapshot (single-writer DELETE-mode SQLite, local 0700 work dir, zero WAL/SHM on share):
+  sift --home <SHARE_DIR> --storage staged --work-dir <LOCAL_0700> index --source <ALIAS> --root <DIR> --allow-home-in-root --min-size 1M --sort size-desc --max-files 5
+  Implemented attributes: metadata, native_text, ocr, visual_embed
+  Planned/unsupported (exit 3): objects, summary_plain, summary_deep, transcript
 
 SEARCH (compact output saves tokens)
   sift --home <STATE> search --visual "Christmas tree" --fields id,media,date,score,path --limit 12
   sift --home <STATE> search --text "total" --kind receipt --year 2024 --fields id,date,total_candidate,path
-  sift --home <STATE> search --theme "winter morning" --limit 36 --contact-sheet /tmp/sheet.png
-  Filters: --text --visual --theme --kind (receipt|legal|invoice|unknown) --media (photo|video|document)
-           --source --year --from YYYY-MM-DD --until YYYY-MM-DD --near LAT,LON,KM --limit 1..100 --cursor
-  Fields:  id,hit_id,asset_id,media,date,captured_at,score,score_type,kinds,path,alias,source,at_ms,page,excerpt,total_candidate,gps,has_vector,locator
+  sift --home <STATE> search --text "lease" --include-historical --fields id,media,path
+  Filters: --text --visual --theme --kind --media --source --year --from --until --near LAT,LON,KM --limit 1..100 --cursor --include-historical --contact-sheet <OUT_PNG>
 
-INSPECT & VISUAL REVIEW
-  sift --home <STATE> inspect <HIT_ID>                     Evidence + resolved_paths + has_vector
-  sift --home <STATE> similar <HIT_ID> --limit 10          Visual neighbors from stored vectors (no worker)
-  sift --home <STATE> nearby <HIT_ID> --seconds 60         Video frames or photos near same time
-  sift --home <STATE> why <HIT_ID>                         Evidence provenance
-  sift --home <STATE> contact-sheet --ids ID1,ID2 --out /tmp/grid.png [--cols 6] [--thumb 240]
-  Max 36 thumbnails per contact sheet. Inspect one image before reading originals.
+INSPECT BY HIT OR SHA & VISUAL REVIEW
+  sift --home <STATE> asset <SHA256_OR_PREFIX>             Attributes + current/historical locations
+  sift --home <STATE> inspect <HIT_ID>                     Evidence + locations + attributes + has_vector
+  sift --home <STATE> similar <HIT_ID> --limit 10          Visual neighbors (no worker startup)
+  sift --home <STATE> nearby <HIT_ID> --seconds 60         Adjacent frames or capture times
+  sift --home <STATE> contact-sheet --ids ID1,ID2 --out <OUT_PNG> [--cols 6] [--thumb 240]
 
-BATCH (keeps SQLite + Python worker warm)
-  sift --home <STATE> batch --input requests.jsonl   (or --input - for stdin; max 500 lines)
-  Line format: {"id":"q1","op":"search","visual":"snow","fields":"id,date,score","limit":5}
-  Per-line errors never abort the batch.
+BATCH (keeps SQLite + Python worker warm; max 500 lines, 16 KB/line)
+  sift --home <STATE> batch --input requests.jsonl   (or --input - for stdin)
+  Line: {"id":"q1","op":"search","visual":"snow","fields":"id,date,score","limit":5}
 
 ERRORS & EXIT CODES
-  0 ok | 1 runtime/catalog/not_found | 2 invalid_input | 3 capability_unavailable
+  0 ok | 1 runtime/catalog/not_found/locked/corrupt | 2 invalid_input | 3 capability_unavailable
   Stderr JSON includes: ok, code, error, recoverable, suggested_command.
 "#;
 
@@ -80,8 +82,18 @@ pub fn capabilities() -> Value {
             "similar": true,
             "contact_sheet": worker_ok,
             "batch": true,
-            "self_correcting_errors": true
+            "self_correcting_errors": true,
+            "staged_storage": true,
+            "partial_size_index": true,
+            "specific_file_index": true,
+            "selectable_attributes": true,
+            "sha_observations": true
         },
+        "attributes": {
+            "implemented": ingest::IMPLEMENTED_ATTRS,
+            "unsupported": ingest::UNSUPPORTED_ATTRS
+        },
+        "storage_modes": ["local", "staged"],
         "media": {
             "photo": ["png", "jpg", "jpeg", "heic", "heif", "webp"],
             "video": ["mp4", "mov"],
@@ -91,7 +103,7 @@ pub fn capabilities() -> Value {
         "commands": [
             "guide", "capabilities", "schema", "examples", "doctor",
             "index", "status", "stats", "duplicates",
-            "search", "inspect", "why", "nearby", "similar",
+            "search", "inspect", "asset", "why", "nearby", "similar",
             "contact-sheet", "batch", "serve"
         ],
         "limits": {
@@ -100,7 +112,8 @@ pub fn capabilities() -> Value {
             "max_contact_sheet_cols": 12,
             "min_contact_sheet_thumb": 64,
             "max_contact_sheet_thumb": 512,
-            "max_batch_lines": 500
+            "max_batch_lines": 500,
+            "max_batch_line_bytes": 16384
         }
     })
 }
@@ -124,6 +137,23 @@ pub fn examples() -> Value {
                 ]
             },
             {
+                "name": "staged_share_5file_test",
+                "commands": [
+                    "sift --home <SHARE_SIFT_SUBDIR> --storage staged --work-dir <LOCAL_0700> index --source share --root <SHARE_ROOT> --allow-home-in-root --min-size 1M --sort size-desc --max-files 5 --attributes metadata,native_text,ocr --dry-run",
+                    "sift --home <SHARE_SIFT_SUBDIR> --storage staged --work-dir <LOCAL_0700> index --source share --root <SHARE_ROOT> --allow-home-in-root --min-size 1M --sort size-desc --max-files 5 --attributes metadata,native_text,ocr",
+                    "sift --home <SHARE_SIFT_SUBDIR> --work-dir <LOCAL_0700> status",
+                    "sift --home <SHARE_SIFT_SUBDIR> --work-dir <LOCAL_0700> asset <SHA256>"
+                ]
+            },
+            {
+                "name": "specific_files_and_attribute_enrichment",
+                "commands": [
+                    "sift --home <STATE> index --source fam --root <DIR> --file <DIR>/a.jpg --attributes metadata",
+                    "sift --home <STATE> index --source fam --root <DIR> --file <DIR>/a.jpg --attributes ocr,visual_embed",
+                    "sift --home <STATE> search --include-historical --fields id,media,path --limit 25"
+                ]
+            },
+            {
                 "name": "christmas_film_selection",
                 "commands": [
                     "sift --home <STATE> search --theme \"Christmas morning\" --fields id,media,date,score,at_ms,path --limit 36 --contact-sheet <OUT_PNG>",
@@ -133,25 +163,13 @@ pub fn examples() -> Value {
                 ]
             },
             {
-                "name": "receipt_totals",
-                "commands": [
-                    "sift --home <STATE> search --kind receipt --year 2024 --fields id,date,total_candidate,path --limit 25"
-                ]
-            },
-            {
-                "name": "legal_clauses",
-                "commands": [
-                    "sift --home <STATE> search --kind legal --text \"governing law\" --fields id,page,excerpt,path --limit 20"
-                ]
-            },
-            {
                 "name": "warm_batch",
                 "commands": [
                     "sift --home <STATE> batch --input -"
                 ],
                 "stdin_jsonl": [
                     {"id": "s1", "op": "stats"},
-                    {"id": "s2", "op": "search", "kind": "receipt", "fields": "id,date,path", "limit": 5},
+                    {"id": "s2", "op": "asset", "sha": "<SHA256_OR_PREFIX>"},
                     {"id": "s3", "op": "search", "visual": "Christmas tree", "fields": "id,media,score,path", "limit": 10}
                 ]
             }
@@ -220,6 +238,42 @@ pub fn stats(c: &Connection) -> Result<Value> {
         }
     }
 
+    let mut by_attribute = BTreeMap::<String, i64>::new();
+    if query::has_table(c, "asset_attributes") {
+        let mut st = c.prepare(
+            "SELECT attribute, count(*) FROM asset_attributes WHERE status='populated' GROUP BY attribute ORDER BY attribute",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (a, n) = row?;
+            by_attribute.insert(a, n);
+        }
+    }
+
+    let (obs_current, obs_historical) = if query::has_table(c, "observations") {
+        (
+            scalar(
+                c,
+                "SELECT count(*) FROM observations WHERE status='current'",
+            )?,
+            scalar(
+                c,
+                "SELECT count(*) FROM observations WHERE status='historical'",
+            )?,
+        )
+    } else {
+        (
+            scalar(
+                c,
+                "SELECT count(*) FROM files WHERE present=1 AND hash IS NOT NULL",
+            )?,
+            scalar(
+                c,
+                "SELECT count(*) FROM files WHERE present=0 AND hash IS NOT NULL",
+            )?,
+        )
+    };
+
     Ok(json!({
         "snapshot": info["snapshot"],
         "coverage": info["coverage"],
@@ -233,6 +287,11 @@ pub fn stats(c: &Connection) -> Result<Value> {
         },
         "assets": total_assets,
         "by_media": by_media,
+        "by_attribute": by_attribute,
+        "observations": {
+            "current": obs_current,
+            "historical": obs_historical
+        },
         "segments": {
             "total": total_segments,
             "with_vector": with_vector,
@@ -250,64 +309,75 @@ pub fn stats(c: &Connection) -> Result<Value> {
 }
 
 pub fn error_json(msg: &str) -> (Value, i32) {
-    let (code, exit_code, recoverable, suggested): (&str, i32, bool, Option<&str>) = if msg
-        .contains("visual index or model missing")
-        || msg.contains("model_missing_or_invalid")
-    {
-        (
-            "MODEL_MISSING",
-            3,
-            true,
-            Some("SIFT_MODELS=/path/to/models sift index --root <DIR> --embed"),
-        )
-    } else if msg.contains("Python worker")
-        || msg.contains("extraction worker exited")
-        || msg.contains("missing_tesseract")
-        || msg.contains("missing_english")
-    {
-        ("WORKER_UNAVAILABLE", 3, true, Some("sift doctor"))
-    } else if msg.contains("no_vector") {
-        (
-            "NO_VECTOR",
-            3,
-            true,
-            Some("sift index --root <DIR> --embed"),
-        )
-    } else if msg.contains("no timestamp") {
-        ("NO_TIMESTAMP", 3, false, None)
-    } else if msg.starts_with("capability_unavailable") {
-        ("CAPABILITY_UNAVAILABLE", 3, true, Some("sift capabilities"))
-    } else if msg.starts_with("invalid") {
-        ("INVALID_ARGS", 2, true, Some("sift schema"))
-    } else if msg.contains("overlapping source, state or checkout")
-        || msg.contains("refusing Photos library")
-        || msg.contains("avoid '..' in state paths")
-    {
-        ("BOUNDARY_VIOLATION", 1, true, Some("sift guide"))
-    } else if msg.contains("catalog unavailable") {
-        (
-            "CATALOG_MISSING",
-            1,
-            true,
-            Some("sift index --home <STATE_DIR> --root <SOURCE_DIR>"),
-        )
-    } else if msg == "stale_cursor" {
-        (
-            "STALE_CURSOR",
-            1,
-            true,
-            Some("sift search <same filters without --cursor>"),
-        )
-    } else if msg == "not_found" {
-        (
-            "NOT_FOUND",
-            1,
-            true,
-            Some("sift search --limit 5 --fields id,media,path"),
-        )
-    } else {
-        ("INTERNAL_ERROR", 1, false, Some("sift doctor"))
-    };
+    let (code, exit_code, recoverable, suggested): (&str, i32, bool, Option<&str>) =
+        if msg.contains("is not implemented in this local preview") {
+            ("ATTRIBUTE_UNSUPPORTED", 3, true, Some("sift capabilities"))
+        } else if msg.contains("visual index or model missing")
+            || msg.contains("model_missing_or_invalid")
+        {
+            (
+                "MODEL_MISSING",
+                3,
+                true,
+                Some("SIFT_MODELS=/path/to/models sift index --root <DIR> --embed"),
+            )
+        } else if msg.contains("Python worker")
+            || msg.contains("extraction worker exited")
+            || msg.contains("missing_tesseract")
+            || msg.contains("missing_english")
+        {
+            ("WORKER_UNAVAILABLE", 3, true, Some("sift doctor"))
+        } else if msg.contains("no_vector") {
+            (
+                "NO_VECTOR",
+                3,
+                true,
+                Some("sift index --root <DIR> --embed"),
+            )
+        } else if msg.contains("no timestamp") {
+            ("NO_TIMESTAMP", 3, false, None)
+        } else if msg.starts_with("capability_unavailable") {
+            ("CAPABILITY_UNAVAILABLE", 3, true, Some("sift capabilities"))
+        } else if msg.starts_with("invalid") {
+            ("INVALID_ARGS", 2, true, Some("sift schema"))
+        } else if msg.starts_with("catalog_locked") {
+            (
+                "CATALOG_LOCKED",
+                1,
+                true,
+                Some("Confirm no other writer is active before removing stale sift.lock"),
+            )
+        } else if msg.starts_with("catalog_corrupt") {
+            ("CATALOG_CORRUPT", 1, false, Some("sift doctor"))
+        } else if msg.contains("overlapping source, state or checkout")
+            || msg.contains("refusing Photos library")
+            || msg.contains("avoid '..' in state paths")
+        {
+            ("BOUNDARY_VIOLATION", 1, true, Some("sift guide"))
+        } else if msg.contains("catalog unavailable") {
+            (
+                "CATALOG_MISSING",
+                1,
+                true,
+                Some("sift index --home <STATE_DIR> --root <SOURCE_DIR>"),
+            )
+        } else if msg == "stale_cursor" {
+            (
+                "STALE_CURSOR",
+                1,
+                true,
+                Some("sift search <same filters without --cursor>"),
+            )
+        } else if msg == "not_found" {
+            (
+                "NOT_FOUND",
+                1,
+                true,
+                Some("sift search --limit 5 --fields id,media,path"),
+            )
+        } else {
+            ("INTERNAL_ERROR", 1, false, Some("sift doctor"))
+        };
     (
         json!({
             "ok": false,
