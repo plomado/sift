@@ -68,6 +68,7 @@ struct RawEntry {
     path: PathBuf,
     name: OsString,
     kind: EntryKind,
+    size: Option<u64>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -84,46 +85,281 @@ struct ReadDirBatch {
     errors: Vec<(String, &'static str, io::Error)>,
 }
 
-trait TreeFs {
+trait TreeFs: Sync {
     fn read_dir(&self, dir: &Path) -> io::Result<ReadDirBatch>;
     fn file_len(&self, path: &Path) -> io::Result<Option<u64>>;
+}
+
+fn read_dir_fallback(dir: &Path) -> io::Result<ReadDirBatch> {
+    let mut entries = Vec::new();
+    let mut errors = Vec::new();
+    for ent in fs::read_dir(dir)? {
+        let ent = match ent {
+            Ok(e) => e,
+            Err(e) => {
+                errors.push(("<entry>".to_string(), "dir_entry", e));
+                continue;
+            }
+        };
+        let path = ent.path();
+        let name = ent.file_name();
+        let ft = match ent.file_type() {
+            Ok(t) => t,
+            Err(e) => {
+                errors.push((name.to_string_lossy().into_owned(), "file_type", e));
+                continue;
+            }
+        };
+        let kind = if ft.is_symlink() {
+            EntryKind::Symlink
+        } else if ft.is_dir() {
+            EntryKind::Dir
+        } else if ft.is_file() {
+            EntryKind::File
+        } else {
+            EntryKind::Other
+        };
+        entries.push(RawEntry {
+            path,
+            name,
+            kind,
+            size: None,
+        });
+    }
+    Ok(ReadDirBatch { entries, errors })
+}
+
+#[cfg(target_os = "macos")]
+fn read_dir_bulk_macos(dir: &Path) -> io::Result<ReadDirBatch> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    #[repr(C)]
+    struct AttrList {
+        bitmapcount: u16,
+        reserved: u16,
+        commonattr: u32,
+        volattr: u32,
+        dirattr: u32,
+        fileattr: u32,
+        forkattr: u32,
+    }
+    extern "C" {
+        fn getattrlistbulk(
+            dirfd: libc::c_int,
+            alist: *mut AttrList,
+            attribute_buffer: *mut libc::c_void,
+            buffer_size: libc::size_t,
+            options: u64,
+        ) -> libc::c_int;
+    }
+    struct FdGuard(libc::c_int);
+    impl Drop for FdGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+
+    const ATTR_BIT_MAP_COUNT: u16 = 5;
+    const ATTR_CMN_NAME: u32 = 0x0000_0001;
+    const ATTR_CMN_OBJTYPE: u32 = 0x0000_0008;
+    const ATTR_CMN_ERROR: u32 = 0x2000_0000;
+    const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
+    const ATTR_FILE_DATALENGTH: u32 = 0x0000_0200;
+
+    let cdir = CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let fd = unsafe {
+        libc::open(
+            cdir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _guard = FdGuard(fd);
+
+    let mut al = AttrList {
+        bitmapcount: ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_ERROR | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: ATTR_FILE_DATALENGTH,
+        forkattr: 0,
+    };
+    let mut buf = vec![0u8; 65536];
+    let mut entries = Vec::new();
+    let mut errors = Vec::new();
+    let mut saw_any = false;
+
+    loop {
+        let count = unsafe {
+            getattrlistbulk(
+                fd,
+                &mut al,
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len(),
+                0,
+            )
+        };
+        if count == 0 {
+            break;
+        }
+        if count < 0 {
+            let err = io::Error::last_os_error();
+            if !saw_any
+                && matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOTSUP | libc::ENOSYS | libc::EINVAL)
+                )
+            {
+                drop(_guard);
+                return read_dir_fallback(dir);
+            }
+            return Err(err);
+        }
+        saw_any = true;
+        let mut off: usize = 0;
+        for _ in 0..count {
+            if off.checked_add(24).is_none_or(|e| e > buf.len()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated getattrlistbulk record header",
+                ));
+            }
+            let rec_len = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+            let rec_end = off.checked_add(rec_len).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "getattrlistbulk length overflow",
+                )
+            })?;
+            if rec_len < 24 || rec_end > buf.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid getattrlistbulk record length",
+                ));
+            }
+            let mut cur = off + 4;
+            let c_ret = u32::from_ne_bytes(buf[cur..cur + 4].try_into().unwrap());
+            let f_ret = u32::from_ne_bytes(buf[cur + 12..cur + 16].try_into().unwrap());
+            cur += 20;
+
+            let mut entry_err: u32 = 0;
+            if (c_ret & ATTR_CMN_ERROR) != 0 {
+                if cur + 4 > rec_end {
+                    off = rec_end;
+                    continue;
+                }
+                entry_err = u32::from_ne_bytes(buf[cur..cur + 4].try_into().unwrap());
+                cur += 4;
+            }
+            let mut name_opt: Option<OsString> = None;
+            if (c_ret & ATTR_CMN_NAME) != 0 {
+                if cur + 8 > rec_end {
+                    off = rec_end;
+                    continue;
+                }
+                let name_off = i32::from_ne_bytes(buf[cur..cur + 4].try_into().unwrap());
+                let name_len = u32::from_ne_bytes(buf[cur + 4..cur + 8].try_into().unwrap());
+                let start = (cur as isize).checked_add(name_off as isize);
+                let end = start.and_then(|s| s.checked_add(name_len as isize));
+                if let (Some(s), Some(e)) = (start, end) {
+                    if s >= off as isize && e <= rec_end as isize && s <= e {
+                        let mut bytes = buf[s as usize..e as usize].to_vec();
+                        while bytes.last() == Some(&0) {
+                            bytes.pop();
+                        }
+                        name_opt = Some(OsString::from_vec(bytes));
+                    }
+                }
+                cur += 8;
+            }
+            if entry_err != 0 {
+                let label = name_opt
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "<entry>".to_string());
+                errors.push((
+                    label,
+                    "bulk_entry",
+                    io::Error::from_raw_os_error(entry_err as i32),
+                ));
+                off = rec_end;
+                continue;
+            }
+            let Some(name) = name_opt else {
+                off = rec_end;
+                continue;
+            };
+            if name == "." || name == ".." {
+                off = rec_end;
+                continue;
+            }
+            let mut objtype: Option<u32> = None;
+            if (c_ret & ATTR_CMN_OBJTYPE) != 0 && cur + 4 <= rec_end {
+                objtype = Some(u32::from_ne_bytes(buf[cur..cur + 4].try_into().unwrap()));
+                cur += 4;
+            }
+            let mut size: Option<u64> = None;
+            if (f_ret & ATTR_FILE_DATALENGTH) != 0 && cur + 8 <= rec_end {
+                let dl = i64::from_ne_bytes(buf[cur..cur + 8].try_into().unwrap());
+                size = u64::try_from(dl).ok();
+            }
+            let path = dir.join(&name);
+            let kind = match objtype {
+                Some(1) => EntryKind::File,    // VREG
+                Some(2) => EntryKind::Dir,     // VDIR
+                Some(5) => EntryKind::Symlink, // VLNK
+                Some(_) => EntryKind::Other,   // VBLK, VCHR, VSOCK, VFIFO, etc.
+                None => match path.symlink_metadata() {
+                    Ok(md) => {
+                        let ft = md.file_type();
+                        if ft.is_symlink() {
+                            EntryKind::Symlink
+                        } else if ft.is_dir() {
+                            EntryKind::Dir
+                        } else if ft.is_file() {
+                            size = size.or(Some(md.len()));
+                            EntryKind::File
+                        } else {
+                            EntryKind::Other
+                        }
+                    }
+                    Err(e) => {
+                        errors.push((name.to_string_lossy().into_owned(), "file_type", e));
+                        off = rec_end;
+                        continue;
+                    }
+                },
+            };
+            entries.push(RawEntry {
+                path,
+                name,
+                kind,
+                size: if kind == EntryKind::File { size } else { None },
+            });
+            off = rec_end;
+        }
+    }
+    Ok(ReadDirBatch { entries, errors })
 }
 
 struct RealFs;
 
 impl TreeFs for RealFs {
     fn read_dir(&self, dir: &Path) -> io::Result<ReadDirBatch> {
-        let mut entries = Vec::new();
-        let mut errors = Vec::new();
-        for ent in fs::read_dir(dir)? {
-            let ent = match ent {
-                Ok(e) => e,
-                Err(e) => {
-                    errors.push(("<entry>".to_string(), "dir_entry", e));
-                    continue;
-                }
-            };
-            let path = ent.path();
-            let name = ent.file_name();
-            let ft = match ent.file_type() {
-                Ok(t) => t,
-                Err(e) => {
-                    errors.push((name.to_string_lossy().into_owned(), "file_type", e));
-                    continue;
-                }
-            };
-            let kind = if ft.is_symlink() {
-                EntryKind::Symlink
-            } else if ft.is_dir() {
-                EntryKind::Dir
-            } else if ft.is_file() {
-                EntryKind::File
-            } else {
-                EntryKind::Other
-            };
-            entries.push(RawEntry { path, name, kind });
+        #[cfg(target_os = "macos")]
+        {
+            read_dir_bulk_macos(dir)
         }
-        Ok(ReadDirBatch { entries, errors })
+        #[cfg(not(target_os = "macos"))]
+        {
+            read_dir_fallback(dir)
+        }
     }
 
     fn file_len(&self, path: &Path) -> io::Result<Option<u64>> {
@@ -194,6 +430,11 @@ fn walk_tree_resilient(
     on_error: &mut dyn FnMut(&EnumerationError),
     on_progress: &mut dyn FnMut(i64, usize, i64),
 ) -> Result<WalkResult> {
+    use std::collections::VecDeque;
+    use std::sync::{mpsc, Condvar, Mutex};
+
+    const WALK_WORKERS: usize = 8;
+
     let mut res = WalkResult {
         paths: Vec::new(),
         visited: 0,
@@ -206,141 +447,72 @@ fn walk_tree_resilient(
         retried_recoveries: 0,
         enumeration_errors: Vec::new(),
     };
-    let mut stack = vec![root.to_path_buf()];
     let mut last_progress = Instant::now();
     let mut last_progress_seen: i64 = 0;
 
-    while let Some(dir) = stack.pop() {
-        let is_root = dir == root;
-        let (batch, attempts) = match retry_op(retry_delays, || fs_impl.read_dir(&dir)) {
-            Ok(v) => v,
-            Err((e, attempts)) => {
-                if is_root {
-                    bail!(
-                        "source root unreadable: {} ({:?}, os_error={:?}, attempts={attempts})",
-                        root.display(),
-                        e.kind(),
-                        e.raw_os_error()
-                    );
-                }
-                let rel = dir
-                    .strip_prefix(root)
-                    .ok()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "<dir>".to_string());
-                let ee = EnumerationError {
-                    path: rel,
-                    stage: "read_dir",
-                    error_kind: format!("{:?}", e.kind()),
-                    os_error: e.raw_os_error(),
-                    attempts,
+    let queue_state = (
+        Mutex::new((VecDeque::from([root.to_path_buf()]), false)),
+        Condvar::new(),
+    );
+    let mut in_flight: usize = 1;
+    let mut root_err: Option<anyhow::Error> = None;
+
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..WALK_WORKERS {
+            let tx = tx.clone();
+            let q = &queue_state;
+            scope.spawn(move || loop {
+                let dir = {
+                    let (lock, cv) = q;
+                    let mut st = lock.lock().unwrap();
+                    loop {
+                        if let Some(d) = st.0.pop_front() {
+                            break d;
+                        }
+                        if st.1 {
+                            return;
+                        }
+                        st = cv.wait(st).unwrap();
+                    }
                 };
-                res.walk_errors += 1;
-                if res.enumeration_errors.len() < MAX_ENUM_ERRORS {
-                    res.enumeration_errors.push(ee.clone());
-                }
-                on_error(&ee);
-                continue;
-            }
-        };
-        if attempts > 1 {
-            res.retried_recoveries += 1;
+                let outcome = retry_op(retry_delays, || fs_impl.read_dir(&dir));
+                let _ = tx.send((dir, outcome));
+            });
         }
-        for (entry_name, stage, e) in batch.errors {
-            let rel_dir = dir
-                .strip_prefix(root)
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let rel = if rel_dir.is_empty() {
-                entry_name
-            } else {
-                format!("{rel_dir}/{entry_name}")
+        drop(tx);
+
+        while in_flight > 0 {
+            let Ok((dir, outcome)) = rx.recv() else {
+                break;
             };
-            let ee = EnumerationError {
-                path: rel,
-                stage,
-                error_kind: format!("{:?}", e.kind()),
-                os_error: e.raw_os_error(),
-                attempts: 1,
-            };
-            res.walk_errors += 1;
-            if res.enumeration_errors.len() < MAX_ENUM_ERRORS {
-                res.enumeration_errors.push(ee.clone());
-            }
-            on_error(&ee);
-        }
-        let mut entries = batch.entries;
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
-        let mut subdirs = Vec::new();
-        for ent in entries {
-            let seen_total = res.visited + res.excluded;
-            if (seen_total - last_progress_seen) >= 1_000
-                || last_progress.elapsed() >= Duration::from_secs(5)
-            {
-                on_progress(res.visited, res.paths.len(), res.walk_errors);
-                last_progress = Instant::now();
-                last_progress_seen = seen_total;
-            }
-            let name_lossy = ent.name.to_string_lossy();
-            if (allow_home_in_root && ent.path == home)
-                || name_lossy.starts_with('.')
-                || name_lossy.to_lowercase().ends_with(".photoslibrary")
-                || matches!(ent.kind, EntryKind::Symlink | EntryKind::Other)
-            {
-                res.excluded += 1;
-                continue;
-            }
-            // Verify UTF-8 relative path on both directories and files before descending.
-            let rel_ok = ent
-                .path
-                .strip_prefix(root)
-                .ok()
-                .and_then(|p| p.to_str())
-                .is_some();
-            if !rel_ok {
-                let rel = ent
-                    .path
-                    .strip_prefix(root)
-                    .ok()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "<path>".to_string());
-                let ee = EnumerationError {
-                    path: rel,
-                    stage: "path_utf8",
-                    error_kind: "InvalidData".to_string(),
-                    os_error: None,
-                    attempts: 1,
-                };
-                res.walk_errors += 1;
-                if res.enumeration_errors.len() < MAX_ENUM_ERRORS {
-                    res.enumeration_errors.push(ee.clone());
-                }
-                on_error(&ee);
-                continue;
-            }
-            if ent.kind == EntryKind::Dir {
-                subdirs.push(ent.path);
-                continue;
-            }
-            res.visited += 1;
-            let Some(kind) = classify_file(&ent.path, include_all_files) else {
-                res.unsupported += 1;
-                continue;
-            };
-            let (sz_opt, s_attempts) = match retry_op(retry_delays, || fs_impl.file_len(&ent.path))
-            {
+            in_flight -= 1;
+            let is_root = dir == root;
+            let (batch, attempts) = match outcome {
                 Ok(v) => v,
                 Err((e, attempts)) => {
-                    let rel = ent
-                        .path
+                    if is_root {
+                        root_err = Some(anyhow::anyhow!(
+                            "source root unreadable: {} ({:?}, os_error={:?}, attempts={attempts})",
+                            root.display(),
+                            e.kind(),
+                            e.raw_os_error()
+                        ));
+                        let (lock, cv) = &queue_state;
+                        let mut st = lock.lock().unwrap();
+                        st.0.clear();
+                        st.1 = true;
+                        cv.notify_all();
+                        break;
+                    }
+                    let rel = dir
                         .strip_prefix(root)
                         .ok()
                         .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "<file>".to_string());
+                        .unwrap_or_else(|| "<dir>".to_string());
                     let ee = EnumerationError {
                         path: rel,
-                        stage: "stat",
+                        stage: "read_dir",
                         error_kind: format!("{:?}", e.kind()),
                         os_error: e.raw_os_error(),
                         attempts,
@@ -350,30 +522,169 @@ fn walk_tree_resilient(
                         res.enumeration_errors.push(ee.clone());
                     }
                     on_error(&ee);
+                    if in_flight == 0 {
+                        let (lock, cv) = &queue_state;
+                        lock.lock().unwrap().1 = true;
+                        cv.notify_all();
+                    }
                     continue;
                 }
             };
-            if s_attempts > 1 {
+            if attempts > 1 {
                 res.retried_recoveries += 1;
             }
-            let Some(sz) = sz_opt else {
-                res.excluded += 1;
-                continue;
-            };
-            res.supported += 1;
-            if kind == "other" {
-                res.other_files += 1;
+            for (entry_name, stage, e) in batch.errors {
+                let rel_dir = dir
+                    .strip_prefix(root)
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let rel = if rel_dir.is_empty() {
+                    entry_name
+                } else {
+                    format!("{rel_dir}/{entry_name}")
+                };
+                let ee = EnumerationError {
+                    path: rel,
+                    stage,
+                    error_kind: format!("{:?}", e.kind()),
+                    os_error: e.raw_os_error(),
+                    attempts: 1,
+                };
+                res.walk_errors += 1;
+                if res.enumeration_errors.len() < MAX_ENUM_ERRORS {
+                    res.enumeration_errors.push(ee.clone());
+                }
+                on_error(&ee);
             }
-            if min_size_bytes.is_some_and(|m| sz < m) {
-                res.filtered_out += 1;
-            } else {
-                res.paths.push((ent.path, kind, sz));
+            let mut entries = batch.entries;
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            let mut new_subdirs = Vec::new();
+            for ent in entries {
+                let seen_total = res.visited + res.excluded;
+                if (seen_total - last_progress_seen) >= 1_000
+                    || last_progress.elapsed() >= Duration::from_secs(5)
+                {
+                    on_progress(res.visited, res.paths.len(), res.walk_errors);
+                    last_progress = Instant::now();
+                    last_progress_seen = seen_total;
+                }
+                let name_lossy = ent.name.to_string_lossy();
+                if (allow_home_in_root && ent.path == home)
+                    || name_lossy.starts_with('.')
+                    || name_lossy.to_lowercase().ends_with(".photoslibrary")
+                    || matches!(ent.kind, EntryKind::Symlink | EntryKind::Other)
+                {
+                    res.excluded += 1;
+                    continue;
+                }
+                let rel_ok = ent
+                    .path
+                    .strip_prefix(root)
+                    .ok()
+                    .and_then(|p| p.to_str())
+                    .is_some();
+                if !rel_ok {
+                    let rel = ent
+                        .path
+                        .strip_prefix(root)
+                        .ok()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "<path>".to_string());
+                    let ee = EnumerationError {
+                        path: rel,
+                        stage: "path_utf8",
+                        error_kind: "InvalidData".to_string(),
+                        os_error: None,
+                        attempts: 1,
+                    };
+                    res.walk_errors += 1;
+                    if res.enumeration_errors.len() < MAX_ENUM_ERRORS {
+                        res.enumeration_errors.push(ee.clone());
+                    }
+                    on_error(&ee);
+                    continue;
+                }
+                if ent.kind == EntryKind::Dir {
+                    new_subdirs.push(ent.path);
+                    continue;
+                }
+                res.visited += 1;
+                let Some(kind) = classify_file(&ent.path, include_all_files) else {
+                    res.unsupported += 1;
+                    continue;
+                };
+                let sz = if let Some(bulk_sz) = ent.size {
+                    bulk_sz
+                } else {
+                    let (sz_opt, s_attempts) =
+                        match retry_op(retry_delays, || fs_impl.file_len(&ent.path)) {
+                            Ok(v) => v,
+                            Err((e, attempts)) => {
+                                let rel = ent
+                                    .path
+                                    .strip_prefix(root)
+                                    .ok()
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "<file>".to_string());
+                                let ee = EnumerationError {
+                                    path: rel,
+                                    stage: "stat",
+                                    error_kind: format!("{:?}", e.kind()),
+                                    os_error: e.raw_os_error(),
+                                    attempts,
+                                };
+                                res.walk_errors += 1;
+                                if res.enumeration_errors.len() < MAX_ENUM_ERRORS {
+                                    res.enumeration_errors.push(ee.clone());
+                                }
+                                on_error(&ee);
+                                continue;
+                            }
+                        };
+                    if s_attempts > 1 {
+                        res.retried_recoveries += 1;
+                    }
+                    let Some(len) = sz_opt else {
+                        res.excluded += 1;
+                        continue;
+                    };
+                    len
+                };
+                res.supported += 1;
+                if kind == "other" {
+                    res.other_files += 1;
+                }
+                if min_size_bytes.is_some_and(|m| sz < m) {
+                    res.filtered_out += 1;
+                } else {
+                    res.paths.push((ent.path, kind, sz));
+                }
+            }
+            if !new_subdirs.is_empty() {
+                let (lock, cv) = &queue_state;
+                let mut st = lock.lock().unwrap();
+                for sd in new_subdirs {
+                    in_flight += 1;
+                    st.0.push_back(sd);
+                }
+                cv.notify_all();
+            } else if in_flight == 0 {
+                let (lock, cv) = &queue_state;
+                lock.lock().unwrap().1 = true;
+                cv.notify_all();
             }
         }
-        for sd in subdirs.into_iter().rev() {
-            stack.push(sd);
-        }
+        let (lock, cv) = &queue_state;
+        lock.lock().unwrap().1 = true;
+        cv.notify_all();
+    });
+
+    if let Some(err) = root_err {
+        return Err(err);
     }
+    res.enumeration_errors
+        .sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.stage.cmp(b.stage)));
     Ok(res)
 }
 
@@ -2050,12 +2361,12 @@ mod tests {
     struct MockFs {
         dirs: BTreeMap<PathBuf, Vec<RawEntry>>,
         sizes: BTreeMap<PathBuf, u64>,
-        fail_remaining: std::cell::RefCell<BTreeMap<PathBuf, (u32, i32)>>,
+        fail_remaining: std::sync::Mutex<BTreeMap<PathBuf, (u32, i32)>>,
     }
 
     impl TreeFs for MockFs {
         fn read_dir(&self, dir: &Path) -> io::Result<ReadDirBatch> {
-            let mut fr = self.fail_remaining.borrow_mut();
+            let mut fr = self.fail_remaining.lock().unwrap();
             if let Some((rem, code)) = fr.get_mut(dir) {
                 if *rem > 0 {
                     *rem -= 1;
@@ -2085,11 +2396,13 @@ mod tests {
                     path: big.clone(),
                     name: "big.bin".into(),
                     kind: EntryKind::File,
+                    size: None,
                 },
                 RawEntry {
                     path: flacky.clone(),
                     name: "flaky_dir".into(),
                     kind: EntryKind::Dir,
+                    size: None,
                 },
             ],
         );
@@ -2099,6 +2412,7 @@ mod tests {
                 path: nested.clone(),
                 name: "nested.zip".into(),
                 kind: EntryKind::File,
+                size: None,
             }],
         );
         let mut sizes = BTreeMap::new();
@@ -2107,7 +2421,7 @@ mod tests {
         MockFs {
             dirs,
             sizes,
-            fail_remaining: std::cell::RefCell::new(BTreeMap::new()),
+            fail_remaining: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -2115,7 +2429,8 @@ mod tests {
     fn mock_statted_dir_enoent_transient_recovers() {
         let m = make_mock();
         m.fail_remaining
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .insert(PathBuf::from("/mock/flaky_dir"), (2, libc::ENOENT));
         let mut errs = 0;
         let wr = walk_tree_resilient(
@@ -2141,7 +2456,8 @@ mod tests {
     fn mock_statted_dir_enoent_persistent_reports_incomplete() {
         let m = make_mock();
         m.fail_remaining
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .insert(PathBuf::from("/mock/flaky_dir"), (5, libc::ENOENT));
         let mut seen_errs = Vec::new();
         let wr = walk_tree_resilient(
@@ -2164,5 +2480,35 @@ mod tests {
         assert_eq!(wr.enumeration_errors[0].attempts, 3);
         assert_eq!(seen_errs.len(), 1);
         assert_eq!(wr.paths.len(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn real_fs_bulk_reads_types_and_exact_sizes() {
+        let dir = std::env::temp_dir().join(format!("sift-bulk-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let f_path = dir.join("sample.bin");
+        fs::write(&f_path, vec![0x42u8; 12345]).unwrap();
+        std::os::unix::fs::symlink(&f_path, dir.join("link.bin")).unwrap();
+        let fifo_c = std::ffi::CString::new(dir.join("pipe").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+
+        let batch = RealFs.read_dir(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(batch.errors.is_empty());
+        let by_name: BTreeMap<String, &RawEntry> = batch
+            .entries
+            .iter()
+            .map(|e| (e.name.to_string_lossy().into_owned(), e))
+            .collect();
+        assert_eq!(by_name["sub"].kind, EntryKind::Dir);
+        assert_eq!(by_name["sub"].size, None);
+        assert_eq!(by_name["sample.bin"].kind, EntryKind::File);
+        assert_eq!(by_name["sample.bin"].size, Some(12345));
+        assert_eq!(by_name["link.bin"].kind, EntryKind::Symlink);
+        assert_eq!(by_name["link.bin"].size, None);
+        assert_eq!(by_name["pipe"].kind, EntryKind::Other);
+        assert_eq!(by_name["pipe"].size, None);
     }
 }
