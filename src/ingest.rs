@@ -286,7 +286,7 @@ fn save(
             "INSERT INTO asset_attributes(hash,attribute,status,extractor,updated_at,detail)
              VALUES(?,?,?,?,?,NULL)
              ON CONFLICT(hash,attribute) DO UPDATE SET
-             status=excluded.status,extractor=excluded.extractor,updated_at=excluded.updated_at",
+             status=excluded.status,extractor=excluded.extractor,updated_at=excluded.updated_at,detail=excluded.detail",
             params![hash, attr, status, extractor, now],
         )?;
     }

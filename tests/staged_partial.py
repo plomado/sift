@@ -319,6 +319,7 @@ def main():
         assert r_a2.returncode == 0, r_a2.stderr
         a2 = json.loads(r_a2.stdout)
         assert "metadata" in a2["attributes"]["populated"] and "ocr" in a2["attributes"]["populated"]
+        assert a2["attributes"]["details"]["ocr"]["detail"] is None
         if models_available:
             assert "visual_embed" in a2["attributes"]["populated"]
 
