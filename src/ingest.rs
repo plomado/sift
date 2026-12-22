@@ -1290,15 +1290,37 @@ pub fn index(
         opts.subdirs.is_empty() || !file_mode,
         "invalid: cannot combine --subdir with --file"
     );
+    let mut exclude_set: BTreeSet<String> = BTreeSet::new();
+    for raw_ex in &opts.excludes {
+        let ex = raw_ex.trim().trim_matches('/');
+        ensure!(
+            !ex.is_empty() && !ex.contains('\0'),
+            "invalid: --exclude must be a non-empty name or relative path"
+        );
+        exclude_set.insert(ex.to_string());
+    }
+    let exclude_labels: Vec<String> = exclude_set.iter().cloned().collect();
+
     let mut start_dirs: Vec<PathBuf> = Vec::new();
     let mut subdir_labels: Vec<String> = Vec::new();
     if !opts.subdirs.is_empty() {
-        let mut seen = BTreeSet::new();
+        let mut raw_starts: Vec<PathBuf> = Vec::new();
         for sd in &opts.subdirs {
-            let candidate = if sd.is_absolute() {
-                sd.clone()
+            let trimmed_str = sd.to_string_lossy();
+            let no_trailing = if trimmed_str == "/" {
+                "/".to_string()
             } else {
-                root.join(sd)
+                trimmed_str.trim_end_matches('/').to_string()
+            };
+            let sd_norm = PathBuf::from(if no_trailing.is_empty() {
+                "/"
+            } else {
+                &no_trailing
+            });
+            let candidate = if sd_norm.is_absolute() {
+                sd_norm
+            } else {
+                root.join(&sd_norm)
             };
             let md = candidate
                 .symlink_metadata()
@@ -1323,31 +1345,58 @@ pub fn index(
                     "invalid: --subdir cannot point inside catalog home"
                 );
             }
-            if seen.insert(sc.clone()) {
-                let rel = sc
-                    .strip_prefix(&root)
-                    .ok()
-                    .and_then(|p| p.to_str())
-                    .context("invalid: non-UTF8 --subdir path")?
-                    .to_string();
-                subdir_labels.push(rel);
-                start_dirs.push(sc);
+            let rel_path = sc
+                .strip_prefix(&root)
+                .ok()
+                .and_then(|p| p.to_str())
+                .context("invalid: non-UTF8 --subdir path")?
+                .to_string();
+            if !exclude_set.is_empty() && !rel_path.is_empty() {
+                let mut excluded_hit = exclude_set.contains(&rel_path);
+                let mut anc = PathBuf::new();
+                for comp in Path::new(&rel_path).components() {
+                    let cstr = comp.as_os_str().to_string_lossy();
+                    if exclude_set.contains(cstr.as_ref()) {
+                        excluded_hit = true;
+                        break;
+                    }
+                    anc.push(comp);
+                    if exclude_set.contains(anc.to_string_lossy().as_ref()) {
+                        excluded_hit = true;
+                        break;
+                    }
+                }
+                ensure!(
+                    !excluded_hit,
+                    "invalid: --subdir '{rel_path}' matches --exclude"
+                );
             }
+            raw_starts.push(sc);
+        }
+        // Collapse exact duplicates and nested subtrees (e.g. a + a/b -> a) so files are never double-walked.
+        raw_starts.sort_by(|a, b| {
+            a.components()
+                .count()
+                .cmp(&b.components().count())
+                .then_with(|| a.cmp(b))
+        });
+        for sc in raw_starts {
+            if start_dirs.iter().any(|anc| sc.starts_with(anc)) {
+                continue;
+            }
+            let rel = sc
+                .strip_prefix(&root)
+                .ok()
+                .and_then(|p| p.to_str())
+                .context("invalid: non-UTF8 --subdir path")?
+                .to_string();
+            subdir_labels.push(rel);
+            start_dirs.push(sc);
         }
     } else {
         start_dirs.push(root.clone());
     }
     let start_dirs_is_full_root = start_dirs.len() == 1 && start_dirs[0] == root;
-    let mut exclude_set: BTreeSet<String> = BTreeSet::new();
-    for raw_ex in &opts.excludes {
-        let ex = raw_ex.trim().trim_matches('/');
-        ensure!(
-            !ex.is_empty() && !ex.contains('\0'),
-            "invalid: --exclude must be a non-empty name or relative path"
-        );
-        exclude_set.insert(ex.to_string());
-    }
-    let exclude_labels: Vec<String> = exclude_set.iter().cloned().collect();
 
     let base_partial = min_size_bytes.is_some()
         || opts.max_files.is_some()

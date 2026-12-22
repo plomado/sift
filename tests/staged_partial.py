@@ -842,6 +842,34 @@ def main():
             env=sha_env,
         )
         assert r_sd_bad.returncode == 2 and json.loads(r_sd_bad.stderr)["code"] == "INVALID_ARGS"
+        # Nested --subdir collapses without double-counting; trailing-slash symlink refused; --subdir matching --exclude refused.
+        (sd_src / "sub_a" / "child").mkdir()
+        (sd_src / "sub_a" / "child" / "c.bin").write_bytes(b"C" * 1_100_000)
+        (sd_src / "sym_dir").symlink_to(sd_src / "sub_a")
+        r_sd_nest = run_sift(
+            binary,
+            [
+                "--home", str(sd_home), "index", "--source", "sd", "--root", str(sd_src),
+                "--subdir", "sub_a", "--subdir", "sub_a/child", "--exclude", "skip_dir",
+                "--attributes", "none", "--dry-run",
+            ],
+            env=sha_env,
+        )
+        assert r_sd_nest.returncode == 0, r_sd_nest.stderr
+        sdn = json.loads(r_sd_nest.stdout)
+        assert sdn["subdirs"] == ["sub_a"] and sdn["counts"]["visited"] == 2, sdn
+        r_sd_sym = run_sift(
+            binary,
+            ["--home", str(sd_home), "index", "--source", "sd", "--root", str(sd_src), "--subdir", "sym_dir/", "--attributes", "none", "--dry-run"],
+            env=sha_env,
+        )
+        assert r_sd_sym.returncode == 2 and json.loads(r_sd_sym.stderr)["code"] == "INVALID_ARGS", r_sd_sym.stderr
+        r_sd_ex = run_sift(
+            binary,
+            ["--home", str(sd_home), "index", "--source", "sd", "--root", str(sd_src), "--subdir", "sub_a/skip_dir", "--exclude", "skip_dir", "--attributes", "none", "--dry-run"],
+            env=sha_env,
+        )
+        assert r_sd_ex.returncode == 2 and json.loads(r_sd_ex.stderr)["code"] == "INVALID_ARGS", r_sd_ex.stderr
 
     print(f"Passed staged_partial.py (models={models_available})")
 
