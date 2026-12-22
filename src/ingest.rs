@@ -363,9 +363,9 @@ pub fn index(
     };
 
     let file_mode = !explicit_files.is_empty();
-    let mut canonical_files: Vec<(PathBuf, &'static str, u64)> = Vec::new();
+    let mut deduped_files: Vec<PathBuf> = Vec::new();
     let root = if file_mode {
-        let mut raw_canons = Vec::with_capacity(explicit_files.len());
+        let mut seen = BTreeSet::new();
         for f in &explicit_files {
             ensure!(
                 !f.is_symlink() && f.is_file(),
@@ -375,7 +375,9 @@ pub fn index(
             let fc = f.canonicalize()?;
             check_no_photoslibrary(&fc)?;
             checkout_guard(&fc)?;
-            raw_canons.push(fc);
+            if seen.insert(fc.clone()) {
+                deduped_files.push(fc);
+            }
         }
         let r = if let Some(er) = explicit_root {
             ensure!(
@@ -383,7 +385,7 @@ pub fn index(
                 "invalid: root must be an explicit directory"
             );
             let rc = er.canonicalize()?;
-            for fc in &raw_canons {
+            for fc in &deduped_files {
                 ensure!(
                     fc.starts_with(&rc),
                     "invalid: --file {} is outside --root {}",
@@ -393,14 +395,8 @@ pub fn index(
             }
             rc
         } else {
-            common_ancestor(&raw_canons)?
+            common_ancestor(&deduped_files)?
         };
-        for fc in raw_canons {
-            if let Some(kind) = media(&fc) {
-                let sz = fc.metadata()?.len();
-                canonical_files.push((fc, kind, sz));
-            }
-        }
         r
     } else {
         let raw = explicit_root.context("invalid: supply a root directory or --file")?;
@@ -415,7 +411,7 @@ pub fn index(
     checkout_guard(&root)?;
     storage::validate_home_for_index(home_raw, home, &root, storage_mode, opts.allow_home_in_root)?;
     if opts.allow_home_in_root {
-        for (fc, _, _) in &canonical_files {
+        for fc in &deduped_files {
             ensure!(
                 !fc.starts_with(home),
                 "invalid: --file cannot point inside catalog home"
@@ -450,9 +446,8 @@ pub fn index(
     let mut paths: Vec<(PathBuf, &'static str, u64)> = Vec::new();
 
     if file_mode {
-        for f in &explicit_files {
+        for fc in deduped_files {
             inc(&mut counts, "visited");
-            let fc = f.canonicalize()?;
             if let Some(kind) = media(&fc) {
                 let sz = fc.metadata()?.len();
                 inc(&mut counts, "supported");
@@ -756,13 +751,34 @@ pub fn index(
             opts.stride_ms
         );
         let tx = c.transaction()?;
+        let is_enrichment_failure = existing_asset.is_some() && reason.is_some();
         if let Some(data) = data {
             save(&tx, &hash, kind, &eff_policy, &data, &eff_attrs)?;
         }
-        tx.execute(
-            "INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?,1)",
-            params![alias, rel, signature, hash, reason, generation],
-        )?;
+        if is_enrichment_failure {
+            // Preserve existing valid search visibility when adding optional attributes fails.
+            let err_msg = reason.as_deref().unwrap_or("enrichment_failed");
+            for attr in &requested_attrs {
+                if !existing_attrs.contains(attr) {
+                    tx.execute(
+                        "INSERT INTO asset_attributes(hash,attribute,status,extractor,updated_at,detail)
+                         VALUES(?,?,'failed','extract-2',?,?)
+                         ON CONFLICT(hash,attribute) DO UPDATE SET
+                         status='failed',updated_at=excluded.updated_at,detail=excluded.detail",
+                        params![hash, attr, now, err_msg],
+                    )?;
+                }
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO files VALUES(?,?,?,?,NULL,?,1)",
+                params![alias, rel, signature, hash, generation],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?,1)",
+                params![alias, rel, signature, hash, reason, generation],
+            )?;
+        }
         record_observation(&tx, &hash, &alias, rel, generation, &now)?;
         tx.execute("UPDATE revision SET n=n+1", [])?;
         tx.commit()?;

@@ -245,20 +245,56 @@ def main():
         b2 = json.loads(r_b2.stdout)
         assert b2["counts"]["unchanged"] == 5 and b2["counts"]["indexed"] == 5 and b2["counts"]["deferred"] == 2
 
-        # 7. Specific-file indexing (--file) adds receipt PNG with metadata only, then enriches with ocr(+visual_embed).
+        # 7. Specific-file indexing (--file) deduplicates duplicates, adds receipt PNG with metadata only,
+        #    verifies failed enrichment preserves search visibility, then enriches with ocr(+visual_embed).
         rc_path = share / "photos" / "holiday_receipt.png"
+        r_f1_dry = run_sift(
+            binary,
+            [
+                "--home", str(staged_home), "--storage", "staged", "--work-dir", str(work_dir),
+                "index", "--source", "share", "--root", str(share), "--allow-home-in-root",
+                "--file", str(rc_path), "--file", str(rc_path), "--attributes", "metadata", "--dry-run",
+            ],
+            env=env,
+        )
+        assert r_f1_dry.returncode == 0, r_f1_dry.stderr
+        assert json.loads(r_f1_dry.stdout)["counts"]["visited"] == 1
+        assert json.loads(r_f1_dry.stdout)["counts"]["supported"] == 1
+
         r_f1 = run_sift(
             binary,
             [
                 "--home", str(staged_home), "--storage", "staged", "--work-dir", str(work_dir),
                 "index", "--source", "share", "--root", str(share), "--allow-home-in-root",
-                "--file", str(rc_path), "--attributes", "metadata",
+                "--file", str(rc_path), "--file", str(rc_path), "--attributes", "metadata",
             ],
             env=env,
         )
         assert r_f1.returncode == 0, r_f1.stderr
         assert json.loads(r_f1.stdout)["counts"]["indexed"] == 1
         rc_sha = hashlib.sha256(rc_path.read_bytes()).hexdigest()
+
+        # Simulate failing tesseract on enrichment: existing valid asset must remain visible in default search.
+        fake_bin = base / "fake_bin"
+        fake_bin.mkdir()
+        fake_tess = fake_bin / "tesseract"
+        fake_tess.write_text("#!/bin/sh\nif [ \"$1\" = \"--list-langs\" ]; then echo eng; exit 0; fi\nexit 1\n")
+        fake_tess.chmod(0o755)
+        fail_env = dict(env, PATH=f"{fake_bin}:{env.get('PATH', '')}")
+        r_enr_fail = run_sift(
+            binary,
+            [
+                "--home", str(staged_home), "--storage", "staged", "--work-dir", str(work_dir),
+                "index", "--source", "share", "--root", str(share), "--allow-home-in-root",
+                "--file", str(rc_path), "--attributes", "ocr",
+            ],
+            env=fail_env,
+        )
+        assert r_enr_fail.returncode == 4, r_enr_fail.stderr
+        a_fail = json.loads(run_sift(binary, ["--home", str(staged_home), "--work-dir", str(work_dir), "asset", rc_sha], env=env).stdout)
+        assert a_fail["attributes"]["details"]["ocr"]["status"] == "failed"
+        s_still = json.loads(run_sift(binary, ["--home", str(staged_home), "--work-dir", str(work_dir), "search", "--media", "photo", "--limit", "50"], env=env).stdout)
+        assert any(h["asset_id"] == rc_sha for h in s_still["hits"])
 
         r_a1 = run_sift(binary, ["--home", str(staged_home), "--work-dir", str(work_dir), "asset", rc_sha[:12]], env=env)
         assert r_a1.returncode == 0, r_a1.stderr
@@ -360,6 +396,21 @@ def main():
         s_hist = json.loads(run_sift(binary, ["--home", str(staged_home), "--work-dir", str(work_dir), "search", "--text", "unique_small_term", "--include-historical"], env=env).stdout)
         assert len(s_hist["hits"]) == 1
         assert all(s["observation_status"] == "historical" for s in s_hist["hits"][0]["sources"])
+
+        # Cursor generated with --include-historical must be rejected as STALE_CURSOR without it.
+        cur_p1 = json.loads(run_sift(binary, ["--home", str(staged_home), "--work-dir", str(work_dir), "search", "--limit", "1", "--include-historical"], env=env).stdout)
+        assert cur_p1["next_cursor"]
+        r_stale = run_sift(binary, ["--home", str(staged_home), "--work-dir", str(work_dir), "search", "--limit", "1", "--cursor", cur_p1["next_cursor"]], env=env)
+        assert r_stale.returncode == 1 and json.loads(r_stale.stderr)["code"] == "STALE_CURSOR"
+
+        # Dangling symlink sift-staged.json must be refused on read and local index.
+        dang_dir = base / "dangling_home"
+        dang_dir.mkdir(mode=0o700)
+        (dang_dir / "sift-staged.json").symlink_to(base / "does_not_exist.json")
+        r_dang = run_sift(binary, ["--home", str(dang_dir), "status"], env=env)
+        assert r_dang.returncode == 2 and json.loads(r_dang.stderr)["code"] == "INVALID_ARGS"
+        r_dang_i = run_sift(binary, ["--home", str(dang_dir), "index", "--source", "d", "--root", str(share)], env=env)
+        assert r_dang_i.returncode == 2 and json.loads(r_dang_i.stderr)["code"] == "INVALID_ARGS"
 
         # Stats reports by_attribute and observations counts.
         st_v = json.loads(run_sift(binary, ["--home", str(staged_home), "--work-dir", str(work_dir), "stats"], env=env).stdout)

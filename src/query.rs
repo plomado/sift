@@ -283,7 +283,10 @@ fn search_inner(
     identity["cursor"] = Value::Null;
     let key = format!(
         "{:x}",
-        Sha256::digest(format!("{}{identity}", info["snapshot"]))
+        Sha256::digest(format!(
+            "{}{identity}:{include_historical}",
+            info["snapshot"]
+        ))
     );
     let offset = if let Some(token) = q.cursor.as_ref() {
         let (k, v) = token.split_once('.').context("invalid cursor")?;
@@ -320,6 +323,7 @@ const VALID_FIELDS: &[&str] = &[
     "path",
     "alias",
     "source",
+    "observation_status",
     "at_ms",
     "page",
     "excerpt",
@@ -403,6 +407,10 @@ fn project_hit(hit: &Value, fields: &[String], has_vec: bool) -> Vec<Value> {
                 .unwrap_or(Value::Null),
             "alias" | "source" => first_src
                 .and_then(|s| s.get("alias"))
+                .cloned()
+                .unwrap_or(Value::Null),
+            "observation_status" => first_src
+                .and_then(|s| s.get("observation_status"))
                 .cloned()
                 .unwrap_or(Value::Null),
             "at_ms" => hit["locator"].get("at_ms").cloned().unwrap_or(Value::Null),

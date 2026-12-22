@@ -211,6 +211,11 @@ pub fn validate_home_for_index(
         "invalid: refusing symlink catalog home"
     );
     checkout_guard(home)?;
+    let manifest_path = home.join(MANIFEST_FILE);
+    ensure!(
+        !is_symlink_path(&manifest_path),
+        "invalid: refusing symlink manifest"
+    );
     if storage_mode == StorageMode::Local {
         ensure!(
             !allow_home_in_root,
@@ -218,7 +223,7 @@ pub fn validate_home_for_index(
         );
         separate(home, root)?;
         ensure!(
-            !home.join(MANIFEST_FILE).exists(),
+            !manifest_path.exists(),
             "invalid: staged catalog requires --storage staged"
         );
         return Ok(());
@@ -383,7 +388,16 @@ pub fn prepare_staged_write(home: &Path, work_dir: &Path) -> Result<StagedWriteS
 }
 
 pub fn publish_staged_write(session: StagedWriteSession, conn: Connection) -> Result<Value> {
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    ensure!(
+        busy == 0,
+        "catalog_locked: WAL checkpoint blocked by another reader (busy={busy})"
+    );
+    let journal: String = conn.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
+    ensure!(
+        journal.eq_ignore_ascii_case("delete"),
+        "catalog_corrupt: expected journal_mode=DELETE before publish, got {journal}"
+    );
     let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     ensure!(
         integrity == "ok",
@@ -424,6 +438,10 @@ pub fn resolve_read_db_dir(
         "invalid: refusing symlink catalog home"
     );
     let manifest_path = home.join(MANIFEST_FILE);
+    ensure!(
+        !is_symlink_path(&manifest_path),
+        "invalid: refusing symlink manifest"
+    );
     if !manifest_path.exists() && explicit_storage != StorageMode::Staged {
         return Ok(home.to_path_buf());
     }

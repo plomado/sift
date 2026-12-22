@@ -313,8 +313,11 @@ def extract(path, media, ocr, embed, stride, native_text=True):
                     im = im.rotate(rotation, expand=True)
                 frame(im, dict(type="frame", at_ms=at, stride_ms=stride))
                 due = (at // stride + 1) * stride
+    elif not native_text and path.suffix.lower() != ".pdf":
+        # Respect native_text=False for non-PDF documents even when ocr=True.
+        parts.append(segment(dict(type="document"), "", "metadata"))
     elif not native_text and not ocr:
-        # Metadata-only pass for documents: skip text/OCR extraction cleanly.
+        # Metadata-only pass for PDFs: skip text/OCR extraction cleanly.
         parts.append(segment(dict(type="document"), "", "metadata"))
     elif path.suffix.lower() == ".pdf":
         import pypdfium2 as pdf

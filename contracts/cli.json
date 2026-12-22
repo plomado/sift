@@ -151,6 +151,7 @@
         "path",
         "alias",
         "source",
+        "observation_status",
         "at_ms",
         "page",
         "excerpt",
