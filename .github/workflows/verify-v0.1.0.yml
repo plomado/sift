@@ -1,0 +1,143 @@
+name: Clean install from public Sift v0.1.0
+on:
+  push:
+    branches: [test/v0.1.0-download]
+    paths: [.github/workflows/verify-v0.1.0.yml]
+permissions: {}
+jobs:
+  publish:
+    if: github.repository == 'plomado/sift' && github.ref == 'refs/heads/test/v0.1.0-download'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51150554098
+          name: sift-release
+      - name: Publish only the verified v0.1.0 bundle from the original main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: plomado/sift
+          SOURCE: af5ef640a23ad5c1bb0fbb0d354f8f69be5f49f4
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/actions/runs/51150554098" --jq '.head_sha + ":" + .conclusion')" = "$SOURCE:success"
+          sha256sum --check --strict - <<'CHECK'
+          9981bcc5fb55d282e46d87896fe66d027422eb784b07ab8510f85f23565e691b  RELEASE.md
+          d3cb3eeb0bb96764d4ea4505ff68492794068eef8b514c9f706b1409bd929b8e  SHA256SUMS
+          1dc08e880d7ea356a9bb2d7a0aec351bb5c61f1e742c8baecd553316e6093221  sift-v0.1.0-linux-x86_64.tar.gz
+          629792fb7237d51003ca2bd40ab96354d635775a3b0c488d8534871b2bbb2f61  sift-v0.1.0-macos-arm64.tar.gz
+          CHECK
+          sha256sum --check --strict SHA256SUMS
+          test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$SOURCE"
+          gh api --method POST "repos/$GH_REPO/git/refs" \
+            -f ref=refs/tags/v0.1.0 -f sha="$SOURCE" --silent
+          gh release create v0.1.0 --verify-tag --prerelease --latest=false \
+            --title "Sift v0.1.0" --notes-file RELEASE.md \
+            sift-v0.1.0-macos-arm64.tar.gz sift-v0.1.0-linux-x86_64.tar.gz SHA256SUMS
+
+  install:
+    needs: publish
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-26
+            target: macos-arm64
+            arch: arm64
+            digest: 629792fb7237d51003ca2bd40ab96354d635775a3b0c488d8534871b2bbb2f61
+          - os: ubuntu-24.04
+            target: linux-x86_64
+            arch: x86_64
+            digest: 1dc08e880d7ea356a9bb2d7a0aec351bb5c61f1e742c8baecd553316e6093221
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      PIP_NO_CACHE_DIR: '1'
+    steps:
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Download anonymously and verify the published archive without a checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          uname -sm
+          if [[ "$RUNNER_OS" == macOS ]]; then sw_vers; else cat /etc/os-release; fi
+          work=$(mktemp -d "$RUNNER_TEMP/sift.XXXXXXXX")
+          cd "$work"
+          base=https://github.com/plomado/sift/releases/download/v0.1.0
+          archive=sift-v0.1.0-${{ matrix.target }}.tar.gz
+          for asset in SHA256SUMS "$archive"; do
+            curl --retry 3 -fsSL --proto '=https' "$base/$asset" -o "$asset"
+          done
+          awk -v name="$archive" '$2 == name' SHA256SUMS | shasum -a 256 -c -
+          echo "${{ matrix.digest }}  $archive" | shasum -a 256 -c -
+          shasum -a 256 "$archive"
+          tar -xzf "$archive"
+          cd "${archive%.tar.gz}"
+          test -s INSTALL.md
+          test ! -e Cargo.toml
+          file ./sift
+          ./sift --version
+          test "$(./sift --version)" = "plomado-sift 0.1.0"
+          ./sift --help
+          if [[ "$RUNNER_OS" == macOS ]]; then codesign --verify --verbose ./sift; fi
+          echo "PACKAGE=$PWD" >> "$GITHUB_ENV"
+          echo "WORK=$work" >> "$GITHUB_ENV"
+      - name: Install Python dependencies and models into an empty runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$PACKAGE"
+          python3.12 --version
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            command -v tesseract || brew install tesseract
+            runtime="$HOME/Library/Application Support/Plomado/Sift/0.1-2"
+            test ! -e "$runtime"
+            bash tools/setup-mac.sh
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y tesseract-ocr tesseract-ocr-eng
+            runtime="$(mktemp -d "$HOME/sift.XXXXXXXX")"
+            python3.12 -m venv "$runtime/env"
+            export SIFT_PYTHON="$runtime/env/bin/python"
+            export SIFT_HOME="$runtime/catalog"
+            export SIFT_MODELS="$runtime/models"
+            "$SIFT_PYTHON" -m pip install --only-binary=:all: -r requirements.txt
+            ./sift doctor
+            "$SIFT_PYTHON" -B -c 'import os, pathlib, sys; sys.path.insert(0, "tools"); from public100 import models; models(pathlib.Path(os.environ["SIFT_MODELS"]), True)'
+          fi
+          tesseract --list-langs | grep -x eng
+          "$runtime/env/bin/python" -m pip check
+          echo "SIFT_PYTHON=$runtime/env/bin/python" >> "$GITHUB_ENV"
+          echo "SIFT_HOME=$runtime/catalog" >> "$GITHUB_ENV"
+          echo "SIFT_MODELS=$runtime/models" >> "$GITHUB_ENV"
+      - name: Verify doctor and reopen a catalog across CLI invocations
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PACKAGE"
+          ./sift doctor | tee "$WORK/doctor.json"
+          "$SIFT_PYTHON" -c 'import json,sys; d=json.load(open(sys.argv[1])); assert all(d[k] is True for k in ("worker","ocr","visual")) and d["version"]=="0.1.0"' "$WORK/doctor.json"
+          mkdir "$WORK/samples"
+          echo "Plomado meadowlark" > "$WORK/samples/test.txt"
+          shasum -a 256 "$WORK/samples/test.txt" > "$WORK/original"
+          ./sift index "$WORK/samples" --dry-run
+          test ! -e "$SIFT_HOME"
+          ./sift index "$WORK/samples"
+          ./sift status
+          ./sift search --text meadowlark --json | "$SIFT_PYTHON" -c 'import json,sys; hits=json.load(sys.stdin)["hits"]; assert len(hits)==1 and hits[0]["sources"][0]["path"]=="test.txt"; print("Reopened catalog, one correct hit")'
+          shasum -a 256 -c "$WORK/original"
+      - name: Reindex 100 public files and run the 50 visual API searches
+        run: |
+          cd "$PACKAGE"
+          "$SIFT_PYTHON" tools/public100.py ./sift "$WORK/public100" --fetch
