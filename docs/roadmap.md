@@ -1,6 +1,6 @@
 # Build sequence and decision register
 
-**Current state · planning.** The repository defines intended behavior and an HTTP schema. No production indexer, service, model evaluation or personal data integration has shipped. Each work package below should produce a reviewable commit or PR with its own test evidence.
+**Current state · 0.1 developer preview.** A tested vertical slice spans milestones 1–5. See [verification and remaining work](verification.md). The table describes target exit criteria. No production release or personal integration yet.
 
 | Order | Work package | Depends on | Exit evidence |
 | --- | --- | --- | --- |

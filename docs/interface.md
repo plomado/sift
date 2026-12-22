@@ -1,6 +1,6 @@
 # CLI and API contract · draft v0.1
 
-Design examples only. The planned binary is `sift`. Use a library call in-process for the CLI, including when no server is running. HTTP clients opt into `sift serve` separately. [OpenAPI](../contracts/openapi.json) specifies the read surface.
+For implemented behavior, see [0.1 setup](setup.md) and [known gaps](verification.md). This document includes future commands. Model installation, retry as a separate command, corrections, profile management and source administration remain planned. The binary is `sift`. Use a library call in-process for the CLI, including when no server is running. HTTP clients opt into `sift serve` separately. [OpenAPI](../contracts/openapi.json) specifies the read surface.
 
 ## Commands
 

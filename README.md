@@ -1,18 +1,17 @@
 # Sift
 
-**Find the right file, page, or second of footage.** Sift is a planned local index for photos, video, and documents. Its first client is a command-line tool. A read-only HTTP API will expose the same queries to other applications.
+**Find the right file, page, or second of footage.** Sift is a local developer preview for photos, video, and documents. Its first client is a command-line tool. A read-only HTTP API exposes the same queries to other applications.
 
-**Stage · Design and contracts.** No executable is shipped yet. Commands below illustrate the intended interface. All examples use fictional sources.
+**0.1 · Tested on Linux.** [Build and run the synthetic demo](docs/setup.md) · [Measured results and limitations](docs/verification.md). The Rust CLI embeds a Python worker for local media extraction and compact visual encoding. Use trusted inputs only. Examples assume an initialized environment.
 
 ```sh
-sift index --source archive --root /media/archive
+sift index --source archive --root "$WORK/samples" --ocr --embed
 sift search --visual "Christmas morning" --year 2019
 sift search --media video --visual "opening presents"
 sift search --kind receipt --text "Northline" --json
 sift search --kind legal --text "automatic renewal"
-sift why hit_42
-sift nearby hit_42 --seconds 30
-sift serve
+sift duplicates
+sift status
 ```
 
 A receipt photographed on a phone is both a photo and a receipt. A scan of a lease can match the clause on page seven. A family movie can match at 80 seconds. Sift should keep those distinctions visible in every result.
@@ -38,4 +37,4 @@ A receipt photographed on a phone is both a photo and a receipt. A scan of a lea
 4. Index incrementally. Search existing records while another batch runs. A disconnected drive should leave a searchable catalog with honest availability indicators.
 5. Treat a future GUI, MCP adapter, or film editor as a client. Keep their business rules outside the index.
 
-The first evaluation uses generated media in disposable directories on Simular Forge. No personal collection is required to develop or test Sift.
+The first evaluation used generated media in disposable directories on Simular Forge. No personal collection is required to develop or test Sift.
