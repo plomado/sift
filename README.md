@@ -4,6 +4,10 @@
 
 **0.1 · Apple Silicon and Linux developer preview.** [Mac setup and private test](docs/mac.md) · [100 public files on macOS](docs/public100.md) · [Build and run the synthetic demo](docs/setup.md) · [Measured results and limitations](docs/verification.md). The Rust CLI embeds a Python worker for local media extraction and compact visual encoding. Use trusted inputs only. Examples assume an initialized environment.
 
+[GitHub Releases](https://github.com/plomado/sift/releases) · [Verify a download](docs/releases.md#verify-a-download) · [Prepare a preview](docs/releases.md#prepare-a-preview)
+
+Until the first prerelease appears, use the source setup above. A successful Actions rehearsal does not publish a release.
+
 ```sh
 sift index --source archive --root "$WORK/samples" --ocr --embed
 sift search --visual "Christmas morning" --year 2019

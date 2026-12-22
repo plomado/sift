@@ -4,7 +4,7 @@ macOS 14+ on Apple Silicon, Python 3.12 and English Tesseract. The arm64 executa
 
 ## First run
 
-Extract the GitHub Actions artifact ZIP, then unpack `sift-macos-arm64.tar.gz` in its own folder. Alternatively clone the repository and use a current Rust toolchain. Run the following from that folder. The setup script downloads Python wheels and three digest-checked model files. It does not access any photo library. Install missing prerequisites first, e.g. `brew install python@3.12 tesseract` if you use Homebrew.
+For a prerelease, verify the `sift-vX.Y.Z-macos-arm64.tar.gz` download against `SHA256SUMS` before extracting. Open the extracted folder containing `sift`. For a source build, clone the repository and use a current Rust toolchain. Run the following from that folder. The setup script downloads Python wheels and three digest-checked model files. It does not access any photo library. Install missing prerequisites first, e.g. `brew install python@3.12 tesseract` if you use Homebrew.
 
 ```sh
 bash tools/setup-mac.sh
