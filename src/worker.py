@@ -82,10 +82,28 @@ def encode(inp):
     return (vec / np.linalg.norm(vec)).tolist()
 
 
-def ocr_pass(im, layout):
-    buf = io.BytesIO()
+def _prepare_ocr_image(im, *, invert=False, enhance=False):
+    if invert or enhance:
+        gray = ImageOps.grayscale(im)
+        if invert:
+            gray = ImageOps.invert(gray)
+        gray = ImageOps.autocontrast(gray, cutoff=1)
+        w, h = gray.size
+        longest = max(w, h)
+        if 0 < longest < 1200:
+            scale = min(2.0, 2200.0 / longest)
+            gray = gray.resize((int(w * scale), int(h * scale)), Image.Resampling.BICUBIC)
+        elif longest > 2200:
+            gray.thumbnail((2200, 2200))
+        return gray
     copy = im.convert("RGB")
     copy.thumbnail((2200, 2200))
+    return copy
+
+
+def ocr_pass(im, layout, *, invert=False, enhance=False):
+    buf = io.BytesIO()
+    copy = _prepare_ocr_image(im, invert=invert, enhance=enhance)
     copy.save(buf, "PNG")
     p = subprocess.run(
         ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", layout],
@@ -100,58 +118,171 @@ def ocr_pass(im, layout):
     return p.stdout.decode(errors="replace")
 
 
+def _ocr_signal_score(text):
+    kinds, ev = classify(text)
+    has_kind = 1 if any(k != "unknown" for k in kinds) else 0
+    has_total = 1 if any(e.get("field") == "total_candidate" for e in ev) else 0
+    alnum = sum(ch.isalnum() for ch in text)
+    return (has_kind, has_total, min(alnum, 2000))
+
+
 def recognize(im):
-    # Sparse mode finds signs. On a financial scan reconstruct columns and rows.
+    # Detect dark-background slates/frames and invert + autocontrast for Tesseract.
+    probe = ImageOps.grayscale(im)
+    probe.thumbnail((64, 64))
+    pixels = list(probe.getdata())
+    mean_luma = (sum(pixels) / len(pixels)) if pixels else 255.0
+    if mean_luma < 115.0:
+        best_txt = ocr_pass(im, "6", invert=True, enhance=True)
+        alt_txt = ocr_pass(im, "11", invert=True, enhance=True)
+        return alt_txt if _ocr_signal_score(alt_txt) > _ocr_signal_score(best_txt) else best_txt
+
+    # Preserve fast baseline selection on light backgrounds: sparse mode first, then raw block mode on financial scans.
     sparse = ocr_pass(im, "11")
-    if re.search(
-        r"\b(cash|total|invoice|receipt|subtotal|tendered|amount|rounding)\b",
-        sparse,
-        re.I,
-    ):
+    financial = bool(
+        re.search(
+            r"\b(cash|total|invoice|receipt|subtotal|sub-total|tendered|amount|rounding|charged|balance|statement|levy|paid)\b",
+            sparse,
+            re.I,
+        )
+    )
+    chosen = sparse
+    if financial:
         block = ocr_pass(im, "6")
-        if "receipt" in classify(block)[0] or (
-            "receipt" not in classify(sparse)[0] and "invoice" in classify(block)[0]
-        ):
-            return block
-    return sparse
+        b_kinds, _ = classify(block)
+        s_kinds, _ = classify(sparse)
+        if "receipt" in b_kinds or ("receipt" not in s_kinds and "invoice" in b_kinds):
+            chosen = block
+    # Only try enhanced fallback when a financial scan still lacks a total candidate.
+    c_score = _ocr_signal_score(chosen)
+    if financial and c_score[1] == 0:
+        for layout in ("6", "4"):
+            cand = ocr_pass(im, layout, enhance=True)
+            sc = _ocr_signal_score(cand)
+            if sc[:2] > c_score[:2]:
+                chosen = cand
+                c_score = sc
+                if c_score[1] > 0:
+                    break
+    return chosen
+
+
+_CURRENCY_MAP = {
+    "USD": "USD",
+    "EUR": "EUR",
+    "GBP": "GBP",
+    "CAD": "CAD",
+    "AUD": "AUD",
+    "MYR": "MYR",
+    "RM": "MYR",
+    "CHF": "CHF",
+    "€": "EUR",
+    "£": "GBP",
+    "¥": "JPY",
+}
+_MONEY_NUM_PAT = r"(?:\d{1,3}(?:,\d{3})+|\d{1,8})[.,]\s?\d\d"
+_CUR_TOK_PAT = r"(?:USD|EUR|GBP|CAD|AUD|MYR|CHF|RM|[$€£¥])"
+_AMOUNT_TOKEN_RE = re.compile(
+    rf"(?P<pre>{_CUR_TOK_PAT})?\s*(?P<num>{_MONEY_NUM_PAT})\s*(?P<post>USD|EUR|GBP|CAD|AUD|MYR|CHF|RM)?",
+    re.I,
+)
+_STANDALONE_AMOUNT_RE = re.compile(
+    rf"^\s*(?P<pre>{_CUR_TOK_PAT})?\s*(?P<num>{_MONEY_NUM_PAT})\s*(?P<post>USD|EUR|GBP|CAD|AUD|MYR|CHF|RM)?\s*[\W_]*$",
+    re.I,
+)
+_TOTAL_LABEL_EXCLUDE_RE = re.compile(
+    r"\b(sub|sub-total|subtotal|quantity|qty|items?|tax\b|gst\s+summary|excl\w*|discount|change|cash|tendered|tip|gratuity|savings|levy|balance\s+due)\b",
+    re.I,
+)
+_TOTAL_SAME_LINE_RE = re.compile(
+    rf"^\s*(?P<label>grand\s+total|rounded\s+total|round\s+total|total\s+after\s+rounding|net\s+total|total\s+amount|total\s+sales|total\s+paid|total\s+due|amount\s+charged|amount\s+paid|balance\s+paid|net\s+payable|card\s+paid|total)\b(?P<qual>.{{0,42}}?)(?:(?P<pre>{_CUR_TOK_PAT})\s*)?(?P<num>{_MONEY_NUM_PAT})(?:\s*(?P<post>USD|EUR|GBP|CAD|AUD|MYR|CHF|RM))?\s*[\W_]*$",
+    re.I,
+)
+_TOTAL_LABEL_ONLY_RE = re.compile(
+    r"^\s*(?P<label>grand\s+total|rounded\s+total|round\s+total|total\s+after\s+rounding|net\s+total|total\s+amount|total\s+paid|balance\s+paid|amount\s+charged|amount\s+paid|net\s+payable|total)(?:\s*(?:\([^)]{1,20}\)|incl\.?\s*(?:gst|vat|tax)|after\s+rounding|payable|due))?\s*[:=-]?\s*$",
+    re.I,
+)
+_RULE_LINE_RE = re.compile(r"^[\s\-_=*~.]{2,}$")
+
+
+def _normalize_money(raw_num, pre, post):
+    cleaned = raw_num.replace(" ", "")
+    # Strip thousands commas while preserving decimal separator.
+    if re.search(r",\d{3}(?:[.,]|$)", cleaned):
+        parts = re.split(r"[.,](?=\d\d$)", cleaned)
+        if len(parts) == 2:
+            cleaned = parts[0].replace(",", "").replace(".", "") + "." + parts[1]
+        else:
+            cleaned = cleaned.replace(",", "")
+    else:
+        cleaned = cleaned.replace(",", ".")
+    raw_cur = (post or pre or "").upper()
+    currency = _CURRENCY_MAP.get(raw_cur)
+    return cleaned, currency
+
+
+def _label_rank(label, qualifier=""):
+    both = (label + " " + qualifier).casefold()
+    if re.search(r"\b(?:grand|round(?:ed)?)\b|amount\s+charged", both):
+        return 3
+    if re.search(r"net\s+total|total\s+amount|total\s+sales|total\s+paid|balance\s+paid|amount\s+paid|net\s+payable", both):
+        return 2
+    return 1
 
 
 def total_candidates(text):
     # Require a line-item label and one explicit amount. Never compute missing digits.
+    lines = text.splitlines()
     best = 0
     results = {}
-    for line in text.splitlines():
-        match = re.match(
-            r"^\s*((?:grand\s+)?total)\b(.{0,42}?)\b(\d{1,8}[.,]\s?\d\d)\s*[\W_]*$",
-            line,
-            re.I,
-        )
-        if not match:
-            continue
-        label, qualifier, value = match.groups()
-        if re.search(
-            r"\b(sub|quantity|qty|items?|tax|gst summary|excl\w*|discount|change|cash|due|balance)\b",
-            qualifier,
-            re.I,
-        ):
-            continue
-        if re.search(r"\d[.,]\d\d|[-−]", qualifier):
-            continue
-        # Prefer explicit rounded/grand totals over pre-rounding amounts.
-        rank = 2 if re.search(r"grand|round(?:ed)?\b", label + qualifier, re.I) else 1
+
+    def record(rank, amount, currency, excerpt):
+        nonlocal best
         if rank < best:
-            continue
+            return
         if rank > best:
             results.clear()
-        best = rank
-        currency = re.search(r"\b(USD|MYR|EUR|CAD|GBP|AUD)\b", qualifier)
-        amount = value.replace(",", ".").replace(" ", "")
-        results[(amount, currency[1] if currency else None)] = line.strip()
+            best = rank
+        results[(amount, currency)] = excerpt
+
+    for idx, line in enumerate(lines):
+        match = _TOTAL_SAME_LINE_RE.match(line)
+        if match:
+            label = match.group("label")
+            qual = match.group("qual") or ""
+            if _TOTAL_LABEL_EXCLUDE_RE.search(qual):
+                continue
+            if re.fullmatch(r"\s*(?:gst|vat|sales\s+tax)[\s:]*", qual, re.I):
+                continue
+            if re.search(r"\d[.,]\d\d|[-−]", qual):
+                continue
+            amount, currency = _normalize_money(match.group("num"), match.group("pre"), match.group("post"))
+            record(_label_rank(label, qual), amount, currency, line.strip())
+            continue
+
+        # Conservative adjacent-line lookahead for split-column OCR (e.g., TOTAL \n 42.50).
+        lbl_only = _TOTAL_LABEL_ONLY_RE.match(line)
+        if lbl_only:
+            label = lbl_only.group("label")
+            skipped = 0
+            for j in range(idx + 1, len(lines)):
+                nxt = lines[j].strip()
+                if not nxt or _RULE_LINE_RE.match(nxt):
+                    skipped += 1
+                    if skipped > 2:
+                        break
+                    continue
+                amt_m = _STANDALONE_AMOUNT_RE.match(nxt)
+                if amt_m:
+                    amount, currency = _normalize_money(amt_m.group("num"), amt_m.group("pre"), amt_m.group("post"))
+                    record(_label_rank(label), amount, currency, f"{line.strip()} {nxt}")
+                break
+
     for (amount, currency), line in results.items():
         yield dict(
             method="rule",
             field="total_candidate",
-            version="amount-2",
+            version="amount-3",
             value={"decimal": amount, "currency": currency},
             excerpt=line,
         )
@@ -165,53 +296,87 @@ def classify(text):
     def rule(kind, why):
         labels.append(kind)
         evidence.append(
-            dict(method="rule", version="doc-2", field="kind", value=kind, excerpt=why)
+            dict(method="rule", version="doc-3", field="kind", value=kind, excerpt=why)
         )
 
-    heading = re.search(
-        r"(?im)^\s*(?:tax\s+)?invoice(?:\s*(?:#|no\b|number|:|\d)|\s*$)|^\s*bill to\b",
-        text,
+    non_receipt = bool(re.search(r"\bnon[\s-]?receipt\b", norm))
+    invoice_heading = bool(
+        re.search(
+            r"(?im)^\s*(?:tax\s+)?invoice(?:\s*(?:#|no\b|number|:|\d)|\s*$)|^\s*bill to\b|^\s*(?:statement of charges|billing statement|remittance advice|account statement|pro[\s-]?forma(?:\s+invoice)?)\b",
+            text,
+        )
     )
-    if heading and re.search(
-        r"\b(amount due|balance due|due date|payment terms)\b", norm
-    ):
-        rule("invoice", "invoice heading and billing terms")
-    price = bool(re.search(r"\b\d+[.,]\s?\d\d\b", norm))
+    invoice_terms = bool(
+        re.search(
+            r"\b(amount due|balance due|balance payable|due date|payment terms|payable within \d+ days|net \d+|remittance ref)\b",
+            norm,
+        )
+    )
+    pos_completed = (
+        not non_receipt
+        and bool(re.search(r"\b(change|thank you for visiting|tendered|cash bill|cash sales)\b", norm))
+        and bool(re.search(r"(?im)^\s*(?:receipt|check\s*#|store slip)\b", text))
+    )
+    is_invoice = invoice_heading and invoice_terms and not pos_completed
+    if is_invoice:
+        rule("invoice", "invoice/statement heading and billing terms")
+
+    price = bool(re.search(_MONEY_NUM_PAT, norm))
+    fin_line_re = re.compile(
+        rf"(?im)^\s*(?:(?:grand|sub|net)\s*)?(?:sub-?total|total|sales\s+tax|tax|gst|state\s+levy|levy|net\s+merchandise|amount\s+charged|balance\s+paid|amount\s+paid|change|rounding|tendered|paid\s+by|visa|mastercard|amex|debit|cash|sku-?\w*|.*{_CUR_TOK_PAT}\s*{_MONEY_NUM_PAT}|.*{_MONEY_NUM_PAT}\s*(?:USD|EUR|GBP|CAD|AUD|MYR|CHF|RM))\b",
+    )
+    fin_lines = sum(1 for ln in text.splitlines() if fin_line_re.search(ln))
     transaction = bool(
         re.search(
-            r"\b(cash|change|paid by|payment received|tendered|loyalty card)\b", norm
+            r"\b(cash|change|paid by|payment received|tendered|loyalty card|thank you for visiting|visa\b.{0,24}\bpaid|mastercard\b.{0,24}\bpaid|amex\b.{0,24}\bpaid|debit\b.{0,24}\bpaid|balance paid|amount charged)\b",
+            norm,
         )
     )
     ticket = bool(
-        re.search(r"(?im)^.{0,18}\b(receipt|tax invoice|cash bill|cash sales)\b", text)
+        re.search(
+            r"(?im)^.{0,22}\b(receipt|tax invoice|cash bill|cash sales|store slip|check\s*#)\b",
+            text,
+        )
     )
     summary = bool(
         re.search(
-            r"(?im)^\W*(?:(?:grand|sub)\s*)?(total|change|rounding|amount|tax)\b.{0,55}$",
+            r"(?im)^\W*(?:(?:grand|sub[\s-]?|net)\s*)?(total|change|rounding|amount|tax|balance\s+paid|amount\s+charged|state\s+levy)\b.{0,60}$",
             text,
         )
     )
     register = bool(
-        re.search(r"\b(rounding|gst)\b", norm)
-        and re.search(r"\b(qty|subtotal|sub total|total sales)\b", norm)
+        re.search(r"\b(rounding|gst|sales tax|state levy)\b", norm)
+        and re.search(r"\b(qty|subtotal|sub-total|sub total|total sales|net merchandise)\b", norm)
     )
-    if price and summary and (ticket or transaction or register):
-        rule("receipt", "short summary line, monetary amount and purchase cues")
+    if price and summary and fin_lines >= 2 and not non_receipt and (ticket or transaction or register):
+        rule("receipt", "structured purchase lines, monetary amount and POS cues")
         evidence.extend(total_candidates(text))
-    instrument = re.search(
-        r"\b(agreement|contract|lease|affidavit|court order)\b", norm
-    )
-    clause = re.search(
-        r"\b(governing law|hereby|witnesseth|jurisdiction|the parties|this agreement|this lease|this contract)\b",
-        norm,
-    )
-    if (
-        instrument
-        and clause
-        and re.search(
-            r"\b(shall|parties|hereby|governing law|witnesseth|jurisdiction)\b", norm
+
+    casual_narrative = bool(
+        re.search(
+            r"\b(courtroom drama|act\s+iii|synopsis|ask a lawyer|review blog|personal essay|closing monologue)\b",
+            norm,
         )
-    ):
+    )
+    instrument = bool(
+        re.search(
+            r"\b(agreement|contract|lease|non-disclosure agreement|nda|master services agreement|software license|covenant|affidavit|court order|memorandum of understanding)\b",
+            norm,
+        )
+    )
+    clause = bool(
+        re.search(
+            r"\b(governing law|hereby|witnesseth|jurisdiction|the parties|both parties|this agreement|this lease|this contract|this covenant|indemnification|binding arbitration|termination for cause|confidentiality|liability limitations|automatic renewal|written consent)\b",
+            norm,
+        )
+    )
+    obligation = bool(
+        re.search(
+            r"\b(shall|parties|hereby|whereas|governing law|witnesseth|jurisdiction|arbitration|indemnification|termination|liability)\b",
+            norm,
+        )
+    )
+    if instrument and clause and obligation and not casual_narrative:
         rule("legal", "instrument and operative clause")
     return labels or ["unknown"], evidence
 
@@ -335,6 +500,26 @@ def extract(path, media, ocr, embed, stride, native_text=True):
                     method = "ocr"
                 parts.append(segment(dict(type="page", page=n + 1), text, method))
                 page.close()
+        if len(parts) > 1:
+            combined = "\n\n".join(p["text"] for p in parts if p["text"].strip())
+            if combined.strip():
+                doc_kinds, doc_ev = classify(combined)
+                existing_kinds = {k for p in parts for k in p["kinds"] if k != "unknown"}
+                allowed_doc_kinds = {"legal"}
+                if len(parts) <= 4 and "legal" not in doc_kinds and "legal" not in existing_kinds:
+                    allowed_doc_kinds.add("invoice")
+                new_kinds = [k for k in doc_kinds if k in allowed_doc_kinds and k not in existing_kinds]
+                if new_kinds:
+                    merged = [k for k in parts[0]["kinds"] if k != "unknown"] + new_kinds
+                    parts[0]["kinds"] = merged
+                existing_ev = {(e.get("field"), json.dumps(e.get("value"), sort_keys=True)) for p in parts for e in p["evidence"]}
+                for e in doc_ev:
+                    if e.get("field") != "kind" or e.get("value") not in new_kinds:
+                        continue
+                    sig = (e.get("field"), json.dumps(e.get("value"), sort_keys=True))
+                    if sig not in existing_ev:
+                        parts[0]["evidence"].append(e)
+                        existing_ev.add(sig)
     elif path.suffix.lower() == ".docx":
         from docx import Document
 

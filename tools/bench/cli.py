@@ -10,6 +10,7 @@ from pathlib import Path
 from . import HARNESS_VERSION
 from .compare import compare_runs, run_loop
 from .corpus import SPLIT_COUNTS, audit_leakage, generate_corpus
+from .loop_ledger import VALID_DECISIONS, record_loop, summarize_loops
 from .runner import (
     GENERALIZATION_DISCLAIMER,
     SPLIT_ROLES,
@@ -73,6 +74,23 @@ def main(argv: list[str] | None = None) -> int:
     p_loop.add_argument("--no-wait-lock", action="store_true")
     p_loop.add_argument("--lock-timeout", type=float, default=300.0)
 
+    p_log = sub.add_parser("loop-log", help="Append one non-content improvement-loop entry (1..200) outside Git")
+    p_log.add_argument("--work-dir", required=True, type=Path)
+    p_log.add_argument("--loop-num", required=True, type=int)
+    p_log.add_argument("--phase", required=True, type=int)
+    p_log.add_argument("--task", required=True, help="Rattleproject task or goal ID")
+    p_log.add_argument("--hypothesis", required=True)
+    p_log.add_argument("--decision", required=True, choices=VALID_DECISIONS)
+    p_log.add_argument("--commit", default=None)
+    p_log.add_argument("--dev-run-id", default=None)
+    p_log.add_argument("--validation-run-id", default=None)
+    p_log.add_argument("--frozen-eval-checkpoint-id", default=None)
+    p_log.add_argument("--public100-json", default=None, help="Optional JSON object of non-content public100 counts/rates")
+    p_log.add_argument("--notes", default=None)
+
+    p_lstat = sub.add_parser("loop-status", help="Summarize progress across the 200-loop ledger")
+    p_lstat.add_argument("--work-dir", required=True, type=Path)
+
     sub.add_parser("inspect-capabilities", help="List scored, unsupported, and subjective dimensions without touching files")
 
     args = parser.parse_args(argv)
@@ -125,6 +143,26 @@ def main(argv: list[str] | None = None) -> int:
                     lock_timeout_s=args.lock_timeout,
                 )
             )
+        elif args.cmd == "loop-log":
+            pub_metrics = json.loads(args.public100_json) if args.public100_json else None
+            _print_json(
+                record_loop(
+                    args.work_dir,
+                    loop_num=args.loop_num,
+                    phase=args.phase,
+                    rattleproject_task=args.task,
+                    hypothesis=args.hypothesis,
+                    decision=args.decision,
+                    commit_sha=args.commit,
+                    dev_run_id=args.dev_run_id,
+                    validation_run_id=args.validation_run_id,
+                    frozen_eval_checkpoint_id=args.frozen_eval_checkpoint_id,
+                    public100_metrics=pub_metrics,
+                    notes=args.notes,
+                )
+            )
+        elif args.cmd == "loop-status":
+            _print_json(summarize_loops(args.work_dir))
         elif args.cmd == "inspect-capabilities":
             _print_json({
                 "harness_version": HARNESS_VERSION,
