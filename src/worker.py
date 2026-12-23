@@ -1007,9 +1007,10 @@ def extract(path, media, ocr, embed, stride, native_text=True):
                 raise ValueError("page_limit")
             for n in range(len(doc)):
                 page = doc[n]
-                text = page.get_textpage().get_text_range() if native_text else ""
+                raw_text = page.get_textpage().get_text_range() if (native_text or ocr) else ""
+                text = raw_text if native_text else ""
                 method = "native_text" if native_text else "metadata"
-                if not text.strip() and ocr:
+                if not raw_text.strip() and ocr:
                     scale = min(2.5, 2200 / max(page.get_size()))
                     text = recognize(page.render(scale=scale).to_pil())
                     method = "ocr"

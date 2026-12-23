@@ -469,11 +469,22 @@ fn read_bounded_with_timeout(
             }
         }
     };
-    let status = child.wait()?;
-    ensure!(
-        buf.len() <= max_bytes,
-        "plugin_output_limit: plugin stdout exceeded {max_bytes} bytes"
-    );
+    if buf.len() > max_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("plugin_output_limit: plugin stdout exceeded {max_bytes} bytes");
+    }
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("plugin_timeout");
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
     ensure!(
         status.success(),
         "plugin_failed: exited with status {:?}",
@@ -631,6 +642,7 @@ pub fn run_external_plugin(
         "invalid external plugin output: too many records"
     );
     let mut records = Vec::with_capacity(raw_records.len());
+    let mut seen_locators = std::collections::BTreeSet::new();
     for rec in raw_records {
         let obj = rec
             .as_object()
@@ -640,6 +652,11 @@ pub fn run_external_plugin(
             None | Some(Value::Null) => json!({"type": "plugin", "plugin": spec.id}),
             Some(_) => bail!("invalid external plugin output: locator must be object"),
         };
+        let loc_key = locator.to_string();
+        ensure!(
+            seen_locators.insert(loc_key),
+            "invalid external plugin output: duplicate locator"
+        );
         let text_raw = obj.get("text").and_then(Value::as_str).unwrap_or("");
         let text: String = text_raw.chars().take(MAX_RECORD_TEXT_CHARS).collect();
         let kinds: Vec<String> = obj

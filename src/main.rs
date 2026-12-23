@@ -361,14 +361,23 @@ fn migrate_v3_to_v4(conn: &Connection) -> Result<()> {
                 WHEN 'ocr' THEN 'ocr'
                 WHEN 'native_text' THEN 'native_text'
                 ELSE 'metadata'
-            END,
-            plugin_version = CASE method
-                WHEN 'ocr' THEN 'ocr/1.0.0'
-                WHEN 'native_text' THEN 'native_text/3.0.0'
-                ELSE 'metadata/1.0.0'
-            END,
-            vector_plugin_version = CASE WHEN vector IS NOT NULL THEN 'visual_embed/1.0.0' ELSE NULL END
+            END
          WHERE plugin_id = ''",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE segments SET
+            plugin_version = COALESCE(
+                (SELECT a.plugin_version FROM asset_attributes a
+                 WHERE a.hash = segments.hash AND a.plugin_id = segments.plugin_id AND a.plugin_version != ''),
+                CASE plugin_id
+                    WHEN 'ocr' THEN 'ocr/1.0.0'
+                    WHEN 'native_text' THEN 'native_text/3.0.0'
+                    ELSE 'metadata/1.0.0'
+                END
+            ),
+            vector_plugin_version = CASE WHEN vector IS NOT NULL THEN 'visual_embed/1.0.0' ELSE NULL END
+         WHERE plugin_version = ''",
         [],
     )?;
     tx.execute(

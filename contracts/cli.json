@@ -22,6 +22,12 @@
       "description": "Local 0700 working and read-cache directory for --storage staged"
     },
     {
+      "name": "--plugin-dir",
+      "env": "SIFT_PLUGIN_DIR",
+      "type": "path",
+      "description": "Optional directory containing external executable plugins (non-symlink, non-group/world-writable)"
+    },
+    {
       "name": "--json",
       "type": "bool",
       "description": "Force JSON output (default for all commands except guide)"
@@ -39,7 +45,8 @@
   "attributes": {
     "none_mode": "none",
     "implemented": ["metadata", "native_text", "ocr", "visual_embed"],
-    "unsupported": ["objects", "summary_plain", "summary_deep", "transcript"],
+    "optional_probationary": ["audio_transcript"],
+    "unsupported": ["objects", "summary_plain", "summary_deep"],
     "scopes": ["photo", "video", "document", "email", "archive", "pdf", "docx", "txt", "md", "csv", "json", "html", "xml", "xlsx", "eml", "mbox", "zip", "tar"],
     "applicability": {
       "photo": ["metadata", "ocr", "visual_embed"],
@@ -115,6 +122,7 @@
         "--ocr",
         "--embed",
         "--attributes <none|CSV with optional <type>:<attr>>",
+        "--plugins <none|CSV with optional <type>:<plugin>>",
         "--min-size <BYTES|K|M|G|KB|MB|GB|KiB|MiB|GiB>",
         "--sort <name|size-desc|size-asc>",
         "--max-files <1..1000000>",

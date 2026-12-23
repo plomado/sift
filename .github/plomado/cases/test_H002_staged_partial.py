@@ -24,15 +24,19 @@ class StagedPartialContractTest(unittest.TestCase):
         self.assertIn("metadata", cli["attributes"]["implemented"])
         self.assertIn("ocr", cli["attributes"]["implemented"])
         self.assertIn("visual_embed", cli["attributes"]["implemented"])
-        for u in ("objects", "summary_plain", "summary_deep", "transcript"):
+        for u in ("objects", "summary_plain", "summary_deep"):
             self.assertIn(u, cli["attributes"]["unsupported"])
+        self.assertIn("audio_transcript", cli["attributes"]["optional_probationary"])
+        self.assertIn("--plugin-dir", gflags)
         cmds = {c["name"]: c for c in cli["commands"]}
+        self.assertIn("plugins", cmds)
         self.assertIn("asset", cmds)
         self.assertIn("logs", cmds)
         self.assertIn("logs", cmds["batch"]["supported_ops"])
+        self.assertIn("plugins", cmds["batch"]["supported_ops"])
         self.assertEqual(cli["limits"]["max_log_limit"], 500)
         idx_args = " ".join(cmds["index"]["args"])
-        for flag in ("--file", "--attributes", "--min-size", "--sort", "--max-files", "--no-prune", "--allow-home-in-root", "--subdir", "--exclude", "--all-files", "--debug"):
+        for flag in ("--file", "--attributes", "--plugins", "--min-size", "--sort", "--max-files", "--no-prune", "--allow-home-in-root", "--subdir", "--exclude", "--all-files", "--debug"):
             self.assertIn(flag, idx_args)
         logs_args = " ".join(cmds["logs"]["args"])
         for flag in ("--run-id", "--level", "--after-id", "--limit", "--live"):

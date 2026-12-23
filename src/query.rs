@@ -728,21 +728,45 @@ pub fn plugins(
         let mut indexed_assets: i64 = 0;
         if let Some(conn) = c {
             if has_table(conn, "asset_attributes") {
-                let mut st = conn.prepare(
-                    "SELECT CASE WHEN plugin_version!='' THEN plugin_version ELSE extractor END, count(*)
-                     FROM asset_attributes
-                     WHERE (plugin_id=?1 OR (plugin_id='' AND attribute=?1)) AND status='populated'
-                     GROUP BY 1 ORDER BY 1",
-                )?;
-                let mut rr = st.query([&spec.id])?;
-                while let Some(r) = rr.next()? {
-                    let ver: String = r.get(0)?;
-                    let cnt: i64 = r.get(1)?;
-                    indexed_assets += cnt;
-                    if ver != spec.version {
-                        stale_assets += cnt;
+                let has_plugin_cols = conn
+                    .prepare("SELECT plugin_id, plugin_version FROM asset_attributes LIMIT 0")
+                    .is_ok();
+                if has_plugin_cols {
+                    let mut st = conn.prepare(
+                        "SELECT CASE WHEN plugin_version!='' THEN plugin_version ELSE extractor END, count(*)
+                         FROM asset_attributes
+                         WHERE (plugin_id=?1 OR (plugin_id='' AND attribute=?1)) AND status='populated'
+                         GROUP BY 1 ORDER BY 1",
+                    )?;
+                    let mut rr = st.query([&spec.id])?;
+                    while let Some(r) = rr.next()? {
+                        let ver: String = r.get(0)?;
+                        let cnt: i64 = r.get(1)?;
+                        indexed_assets += cnt;
+                        if ver != spec.version {
+                            stale_assets += cnt;
+                        }
+                        version_counts.insert(ver, json!(cnt));
                     }
-                    version_counts.insert(ver, json!(cnt));
+                } else {
+                    let mut st = conn.prepare(
+                        "SELECT extractor, count(*) FROM asset_attributes
+                         WHERE attribute=?1 AND status='populated' GROUP BY 1 ORDER BY 1",
+                    )?;
+                    let mut rr = st.query([&spec.id])?;
+                    while let Some(r) = rr.next()? {
+                        let ext: String = r.get(0)?;
+                        let cnt: i64 = r.get(1)?;
+                        let (_, ver) = plugin::legacy_extractor_to_plugin(&ext, &spec.id);
+                        indexed_assets += cnt;
+                        if ver != spec.version {
+                            stale_assets += cnt;
+                        }
+                        version_counts
+                            .entry(ver)
+                            .and_modify(|v| *v = json!(v.as_i64().unwrap_or(0) + cnt))
+                            .or_insert_with(|| json!(cnt));
+                    }
                 }
             }
         }
@@ -1121,28 +1145,60 @@ pub fn inspect(c: &Connection, id: &str, seconds: Option<u32>) -> Result<Value> 
 
 fn build_fts_query(raw: &str) -> (String, Option<String>) {
     let trimmed = raw.trim();
-    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+    if trimmed.len() >= 2
+        && trimmed.starts_with('"')
+        && trimmed.ends_with('"')
+        && !trimmed[1..trimmed.len() - 1].contains('"')
+    {
         let inner = &trimmed[1..trimmed.len() - 1];
         if !inner.trim().is_empty() {
             return (format!("\"{}\"", inner.replace('"', "\"\"")), None);
         }
     }
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    if tokens.len() <= 1 {
+    // Parse alternating quoted phrases and unquoted tokens joined with AND.
+    let mut parts: Vec<String> = Vec::new();
+    let mut boost_tokens: Vec<String> = Vec::new();
+    let mut chars = trimmed.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if ch == '"' {
+            chars.next();
+            let mut phrase = String::new();
+            for c in chars.by_ref() {
+                if c == '"' {
+                    break;
+                }
+                phrase.push(c);
+            }
+            if !phrase.trim().is_empty() {
+                parts.push(format!("\"{}\"", phrase.replace('"', "\"\"")));
+            }
+        } else {
+            let mut tok = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() || c == '"' {
+                    break;
+                }
+                tok.push(c);
+                chars.next();
+            }
+            if !tok.is_empty() {
+                parts.push(format!("\"{}\"", tok.replace('"', "\"\"")));
+                boost_tokens.push(tok.to_lowercase());
+            }
+        }
+    }
+    if parts.is_empty() {
         let escaped = trimmed.replace('"', "\"\"");
         return (format!("\"{escaped}\""), None);
     }
-    let expr = tokens
-        .iter()
-        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(" AND ");
-    let phrase_lower = tokens
-        .iter()
-        .map(|t| t.to_lowercase())
-        .collect::<Vec<_>>()
-        .join(" ");
-    (expr, Some(phrase_lower))
+    let expr = parts.join(" AND ");
+    let phrase_lower =
+        (!trimmed.contains('"') && boost_tokens.len() >= 2).then(|| boost_tokens.join(" "));
+    (expr, phrase_lower)
 }
 
 fn select(
@@ -1287,7 +1343,11 @@ fn select(
             raw_pid
         };
         let seg_plugin_ver = if raw_pver.is_empty() {
-            plugin::legacy_extractor_to_plugin("extract-3", &seg_plugin_id).1
+            match seg_plugin_id.as_str() {
+                "ocr" => "ocr/1.0.0".to_string(),
+                "native_text" => plugin::PLUGIN_NATIVE_TEXT_VER.to_string(),
+                _ => plugin::PLUGIN_METADATA_VER.to_string(),
+            }
         } else {
             raw_pver
         };
@@ -1412,6 +1472,10 @@ mod tests {
         assert_eq!(
             build_fts_query("\"renewal deadline\""),
             ("\"renewal deadline\"".to_string(), None)
+        );
+        assert_eq!(
+            build_fts_query("\"foo\" \"bar\""),
+            ("\"foo\" AND \"bar\"".to_string(), None)
         );
         assert_eq!(
             build_fts_query("foo OR NOT bar"),

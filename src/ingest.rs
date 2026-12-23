@@ -1192,8 +1192,10 @@ fn save_builtin_with_preservation(
         ],
     )?;
     let now = storage::now_iso();
+    let mut seen_locs: BTreeSet<String> = BTreeSet::new();
     for part in data["parts"].as_array().context("worker output")? {
         let loc = part["locator"].to_string();
+        seen_locs.insert(loc.clone());
         let id = format!("{:x}", Sha256::digest(format!("{hash}/{loc}")));
         let prev_seg = preserved.get(&loc);
         let new_method = part["method"].as_str().unwrap_or("metadata");
@@ -1318,6 +1320,56 @@ fn save_builtin_with_preservation(
             params![hash, seg_pid, seg_pver, loc, status_rec, meta_json, final_text, final_kinds, final_evidence, now],
         )?;
     }
+    // Preserve unmatched sibling segments whose owning plugin was not re-run (or that still carry vectors).
+    for (loc, ps) in preserved {
+        if seen_locs.contains(loc) {
+            continue;
+        }
+        let keep_text = (ps.method == "ocr" && !ran_ocr)
+            || (ps.method == "native_text" && !ran_native)
+            || (ps.method == "metadata");
+        let keep_vec = ps.vector.is_some() && !ran_embed;
+        if !keep_text && !keep_vec {
+            c.execute(
+                "DELETE FROM plugin_records WHERE hash=?1 AND locator=?2 AND plugin_id IN ('metadata','native_text','ocr','visual_embed')",
+                params![hash, loc],
+            )?;
+            continue;
+        }
+        let id = format!("{:x}", Sha256::digest(format!("{hash}/{loc}")));
+        let pid = if ps.plugin_id.is_empty() {
+            ps.method.clone()
+        } else {
+            ps.plugin_id.clone()
+        };
+        let pver = if ps.plugin_version.is_empty() {
+            registry
+                .active_version(&pid)
+                .unwrap_or("unknown")
+                .to_string()
+        } else {
+            ps.plugin_version.clone()
+        };
+        let (final_vec, vec_pver) = if keep_vec {
+            (
+                ps.vector.clone(),
+                ps.vector_plugin_version
+                    .clone()
+                    .or_else(|| Some(plugin::PLUGIN_VISUAL_EMBED_VER.to_string())),
+            )
+        } else {
+            (None, None)
+        };
+        c.execute(
+            "INSERT INTO segments(hash,hit,locator,kinds,method,evidence,vector,plugin_id,plugin_version,vector_plugin_version)
+             VALUES(?,?,?,?,?,?,?,?,?,?)",
+            params![hash, id, loc, ps.kinds, ps.method, ps.evidence, final_vec, pid, pver, vec_pver],
+        )?;
+        c.execute(
+            "INSERT INTO words(rowid,body) VALUES(?,?)",
+            params![c.last_insert_rowid(), ps.text],
+        )?;
+    }
     for attr in attrs_written {
         let pver = registry
             .active_version(attr)
@@ -1363,7 +1415,7 @@ fn save_external_plugin_output(
     if out.records.is_empty() {
         c.execute(
             "INSERT INTO plugin_records(hash,plugin_id,plugin_version,locator,status,metadata_json,text_body,kinds,evidence,produced_at)
-             VALUES(?1,?2,?3,'{\"type\":\"plugin\"}','empty','{}','[]','[]','[]',?4)",
+             VALUES(?1,?2,?3,'{\"type\":\"plugin\"}','empty','{}','','[]','[]',?4)",
             params![hash, out.plugin_id, out.plugin_version, now],
         )?;
     } else {
@@ -2542,7 +2594,9 @@ pub fn index(
                 )?;
             }
             record_na_attrs(&tx, &hash, &req_na, subtype, &now, registry)?;
-        } else if existing_asset.is_none() && !external_outputs.is_empty() {
+        } else if existing_asset.is_none()
+            && (!external_outputs.is_empty() || !external_failures.is_empty())
+        {
             tx.execute(
                 "INSERT INTO assets(hash,media,policy,captured,lat,lon) VALUES(?,?,?,NULL,NULL,NULL)",
                 params![hash, kind, "plugin-only"],

@@ -279,7 +279,7 @@ def main() -> None:
         assert rc != 0
         ov.rmdir()
 
-        # 8. Real SQLite schema v3 -> v4 migration via CLI
+        # 8. Real SQLite schema v3 -> v4 migration via CLI (also test read-only `plugins --stale` on v3 DB first!)
         v3_home = root / "v3_home"
         v3_home.mkdir(mode=0o700)
         v3_db = v3_home / "catalog.sqlite3"
@@ -306,6 +306,80 @@ def main() -> None:
         )
         v3c.commit()
         v3c.close()
+
+        # Verify read-only `sift plugins --stale` works cleanly on an unmigrated v3 DB (#3).
+        rc, out, err = _run([sift_bin, "--home", str(v3_home), "plugins", "--stale"], env=no_models_env)
+        assert rc == 0, f"v3 read-only plugins --stale failed: {rc} {out} {err}"
+        v3_st = json.loads(out)
+        assert [p["id"] for p in v3_st["plugins"]] == ["ocr"] and v3_st["plugins"][0]["stale_assets"] == 1, v3_st
+
+        # Multi-quoted FTS query (#11).
+        rc, out, err = _run(
+            [sift_bin, "--home", str(home), "search", "--text", '"alpha" "beta"', "--fields", "id,path"],
+            env=no_models_env,
+        )
+        assert rc == 0 and json.loads(out)["total"] == 3, f"multi-quoted failed: {rc} {out} {err}"
+
+        # External-only failing plugin on a brand-new asset must NOT FK-crash (#1),
+        # zero-record plugin stores '' in text_body (#7), duplicate locators rejected (#8).
+        edge_src = root / "edge_src"
+        edge_home = root / "edge_home"
+        edge_pdir = root / "edge_plugins"
+        for d in (edge_src, edge_home, edge_pdir):
+            d.mkdir(mode=0o700)
+        (edge_src / "one.txt").write_text("edge test file\n", encoding="utf-8")
+
+        fail_py = edge_pdir / "fail_ext.py"
+        fail_py.write_text(
+            "#!/usr/bin/env python3\nimport json, sys\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == '--manifest':\n"
+            "    print(json.dumps({'id':'fail_ext','version':'1.0.0','media':['document'],'enabled_by_default':False}))\n"
+            "    raise SystemExit(0)\n"
+            "sys.stdin.readline()\nprint(json.dumps({'error':'boom'}))\n",
+            encoding="utf-8",
+        )
+        os.chmod(fail_py, 0o700)
+        rc, out, err = _run(
+            [sift_bin, "--home", str(edge_home), "--plugin-dir", str(edge_pdir), "index", "--source", "e", "--root", str(edge_src), "--plugins", "fail_ext"],
+            env=no_models_env,
+        )
+        assert rc == 4 and "FOREIGN KEY" not in err and "FOREIGN KEY" not in out, f"ext-only fail FK bug: {rc} {out} {err}"
+
+        empty_py = edge_pdir / "empty_ext.py"
+        empty_py.write_text(
+            "#!/usr/bin/env python3\nimport json, sys\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == '--manifest':\n"
+            "    print(json.dumps({'id':'empty_ext','version':'1.0.0','media':['document'],'enabled_by_default':False}))\n"
+            "    raise SystemExit(0)\n"
+            "sys.stdin.readline()\nprint(json.dumps({'ok':{'plugin_id':'empty_ext','plugin_version':'1.0.0','records':[]}}))\n",
+            encoding="utf-8",
+        )
+        os.chmod(empty_py, 0o700)
+        rc, out, err = _run(
+            [sift_bin, "--home", str(edge_home), "--plugin-dir", str(edge_pdir), "index", "--source", "e", "--root", str(edge_src), "--plugins", "empty_ext", "--verify"],
+            env=no_models_env,
+        )
+        assert rc == 0, f"empty_ext failed: {rc} {out} {err}"
+        ec = sqlite3.connect(edge_home / "catalog.sqlite3")
+        tb = ec.execute("SELECT text_body FROM plugin_records WHERE plugin_id='empty_ext'").fetchone()[0]
+        assert tb == "", f"expected empty string text_body, got {tb!r}"
+        ec.close()
+
+        dup_py = edge_pdir / "dup_ext.py"
+        dup_py.write_text(
+            "#!/usr/bin/env python3\nimport json, sys\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == '--manifest':\n"
+            "    print(json.dumps({'id':'dup_ext','version':'1.0.0','media':['document'],'enabled_by_default':False}))\n"
+            "    raise SystemExit(0)\n"
+            "sys.stdin.readline()\nprint(json.dumps({'ok':{'plugin_id':'dup_ext','plugin_version':'1.0.0','records':[{'text':'a'},{'text':'b'}]}}))\n",
+            encoding="utf-8",
+        )
+        os.chmod(dup_py, 0o700)
+        rc, out, err = _run(
+            [sift_bin, "--home", str(edge_home), "--plugin-dir", str(edge_pdir), "index", "--source", "e", "--root", str(edge_src), "--plugins", "dup_ext", "--verify"],
+            env=no_models_env,
+        )
+        assert rc == 4 and "duplicate locator" in out, f"dup locator not rejected cleanly: {rc} {out} {err}"
 
         rc, out, err = _run(
             [sift_bin, "--home", str(v3_home), "index", "--source", "t", "--root", str(src), "--attributes", "none"],
