@@ -2111,9 +2111,151 @@ pub fn index(
             counts["deferred"] = json!(deferred);
             counts["partial"] = json!(1);
         }
-        let preview: Vec<Value> = paths
+        let selected_slice = &paths[..selected_count];
+        // Read-only inspection of any existing catalog so --dry-run shows new vs selective upgrade vs unchanged
+        // without creating DB files, taking locks, or hashing files on disk.
+        let ro_cat: Option<Connection> = (|| {
+            let rd =
+                storage::resolve_read_db_dir(home_raw, home, storage_mode, work_dir_opt).ok()?;
+            if !rd.join("catalog.sqlite3").is_file() {
+                return None;
+            }
+            let conn = open(&rd, false).ok()?;
+            conn.execute_batch("BEGIN").ok()?;
+            Some(conn)
+        })();
+        let mut catalog_preview: Option<Value> = None;
+        let mut per_path_action: BTreeMap<String, (String, Vec<String>, Option<String>)> =
+            BTreeMap::new();
+        if let Some(rc) = ro_cat.as_ref() {
+            let has_sources = rc
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources'",
+                    [],
+                    |_| Ok(()),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .is_some();
+            let has_files = rc
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='files'",
+                    [],
+                    |_| Ok(()),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .is_some();
+            let has_attrs = rc
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='asset_attributes'",
+                    [],
+                    |_| Ok(()),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .is_some();
+            let source_exists = has_sources
+                && rc
+                    .query_row("SELECT 1 FROM sources WHERE alias=?1", [&alias], |_| Ok(()))
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .is_some();
+            if source_exists && has_files {
+                let mut would_index: u64 = 0;
+                let mut would_upgrade: u64 = 0;
+                let mut unchanged_cnt: u64 = 0;
+                let mut prev_failed: u64 = 0;
+                let mut upg_by_plugin: BTreeMap<String, u64> = BTreeMap::new();
+                let mut upg_paths: Vec<Value> = Vec::new();
+                let mut fail_paths: Vec<Value> = Vec::new();
+                let mut seen_hashes_upgrade: BTreeSet<String> = BTreeSet::new();
+                for (p, kind, _sz) in selected_slice {
+                    let Some(rel) = p.strip_prefix(&root).ok().and_then(|r| r.to_str()) else {
+                        continue;
+                    };
+                    let subtype = file_subtype(p, kind);
+                    let (req_app, _) = plan.resolve_for_with_registry(kind, subtype, registry);
+                    let cur_stamp = stamp(p).ok();
+                    let prev_row: Option<(String, Option<String>, Option<String>)> = rc
+                        .query_row(
+                            "SELECT stamp, error, hash FROM files WHERE alias=?1 AND path=?2",
+                            params![alias, rel],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten();
+                    match (prev_row, cur_stamp) {
+                        (Some((old_s, Some(err), _)), Some(cs)) if old_s == cs => {
+                            prev_failed += 1;
+                            if fail_paths.len() < 20 {
+                                fail_paths.push(json!({"path": rel, "reason": err}));
+                            }
+                            per_path_action.insert(
+                                rel.to_string(),
+                                ("previous_failed".into(), vec![], Some(err)),
+                            );
+                        }
+                        (Some((old_s, None, Some(h))), Some(cs))
+                            if old_s == cs && !h.is_empty() =>
+                        {
+                            let evs = if has_attrs {
+                                load_asset_plugin_versions(rc, &h).unwrap_or_default()
+                            } else {
+                                BTreeMap::new()
+                            };
+                            let stale: Vec<String> = req_app
+                                .iter()
+                                .filter(|pid| !is_plugin_up_to_date(&evs, pid, registry))
+                                .cloned()
+                                .collect();
+                            if stale.is_empty() {
+                                unchanged_cnt += 1;
+                                per_path_action
+                                    .insert(rel.to_string(), ("unchanged".into(), vec![], None));
+                            } else if seen_hashes_upgrade.insert(h.clone()) {
+                                would_upgrade += 1;
+                                for pid in &stale {
+                                    *upg_by_plugin.entry(pid.clone()).or_insert(0) += 1;
+                                }
+                                if upg_paths.len() < 20 {
+                                    upg_paths.push(json!({"path": rel, "plugins": stale}));
+                                }
+                                per_path_action
+                                    .insert(rel.to_string(), ("upgrade".into(), stale, None));
+                            } else {
+                                // Identical byte copy of an asset already counted in would_upgrade
+                                unchanged_cnt += 1;
+                                per_path_action
+                                    .insert(rel.to_string(), ("unchanged".into(), vec![], None));
+                            }
+                        }
+                        _ => {
+                            would_index += 1;
+                            per_path_action.insert(rel.to_string(), ("index".into(), vec![], None));
+                        }
+                    }
+                }
+                catalog_preview = Some(json!({
+                    "source_exists": true,
+                    "would_index": would_index,
+                    "would_upgrade": would_upgrade,
+                    "unchanged": unchanged_cnt,
+                    "previous_failed": prev_failed,
+                    "upgrade_by_plugin": upg_by_plugin,
+                    "upgrade_paths": upg_paths,
+                    "failed_paths": fail_paths
+                }));
+            }
+        }
+        let preview: Vec<Value> = selected_slice
             .iter()
-            .take(selected_count.min(50))
+            .take(50)
             .filter_map(|(p, kind, sz)| {
                 let subtype = file_subtype(p, kind);
                 let (app, na) = plan.resolve_for_with_registry(kind, subtype, registry);
@@ -2121,7 +2263,7 @@ pub fn index(
                     .ok()
                     .and_then(|rel| rel.to_str())
                     .map(|rel| {
-                        json!({
+                        let mut row = json!({
                             "path": rel,
                             "bytes": sz,
                             "media": kind,
@@ -2129,7 +2271,17 @@ pub fn index(
                             "sha_only": app.is_empty(),
                             "applicable_attributes": app.into_iter().collect::<Vec<_>>(),
                             "not_applicable_attributes": na.into_iter().collect::<Vec<_>>()
-                        })
+                        });
+                        if let Some((act, st_p, prev_e)) = per_path_action.get(rel) {
+                            row["action"] = json!(act);
+                            if !st_p.is_empty() {
+                                row["stale_plugins"] = json!(st_p);
+                            }
+                            if let Some(pe) = prev_e {
+                                row["previous_error"] = json!(pe);
+                            }
+                        }
+                        row
                     })
             })
             .collect();
@@ -2155,6 +2307,9 @@ pub fn index(
             "storage": storage_label,
             "selected_preview": preview
         });
+        if let Some(cp) = catalog_preview {
+            dry_out["catalog_preview"] = cp;
+        }
         if !subdir_labels.is_empty() {
             dry_out["subdirs"] = json!(subdir_labels);
         }

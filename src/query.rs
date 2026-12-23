@@ -138,10 +138,26 @@ pub fn status(c: &Connection) -> Result<Value> {
         }
         caps
     };
-    Ok(
-        json!({"snapshot":snapshot(c)?,"coverage":if partial{"partial"}else{"complete"},"sources":list,"capabilities":capabilities,
-    "backlog":scalar(c,"SELECT count(*) FROM sources WHERE running=1")?}),
-    )
+    let mut failed_files = vec![];
+    if has_table(c, "files") {
+        let mut fst = c.prepare(
+            "SELECT alias, path, error FROM files WHERE error IS NOT NULL ORDER BY alias, path LIMIT 20",
+        )?;
+        let mut fr = fst.query([])?;
+        while let Some(r) = fr.next()? {
+            failed_files.push(json!({
+                "alias": r.get::<_, String>(0)?,
+                "path": r.get::<_, String>(1)?,
+                "reason": r.get::<_, String>(2)?
+            }));
+        }
+    }
+    let mut obj = json!({"snapshot":snapshot(c)?,"coverage":if partial{"partial"}else{"complete"},"sources":list,"capabilities":capabilities,
+    "backlog":scalar(c,"SELECT count(*) FROM sources WHERE running=1")?});
+    if !failed_files.is_empty() {
+        obj["failed_files"] = Value::Array(failed_files);
+    }
+    Ok(obj)
 }
 pub fn duplicates(c: &Connection) -> Result<Value> {
     let mut s=c.prepare("SELECT hash,json_group_array(json_object('alias',alias,'path',path)) FROM (SELECT * FROM files WHERE present=1 AND error IS NULL ORDER BY alias,path) GROUP BY hash HAVING count(*)>1 ORDER BY hash")?;
@@ -1616,7 +1632,17 @@ fn expand_unquoted_token(tok: &str, next_tok: Option<&str>) -> (String, usize) {
             Some((a, b)) => (a, Some(b)),
             None => (no_commas.as_str(), None),
         };
-        if (frac_opt.is_some() || had_cur || had_comma)
+        let bare_non_year_int = frac_opt.is_none()
+            && !had_cur
+            && !had_comma
+            && !int_p.starts_with('0')
+            && int_p.bytes().all(|b| b.is_ascii_digit())
+            && (int_p.len() >= 5
+                || (int_p.len() == 4
+                    && int_p
+                        .parse::<u32>()
+                        .is_ok_and(|y| !(1900..=2100).contains(&y))));
+        if (frac_opt.is_some() || had_cur || had_comma || bare_non_year_int)
             && int_p.len() >= 4
             && int_p.bytes().all(|b| b.is_ascii_digit())
             && !int_p.starts_with('0')
@@ -2502,13 +2528,67 @@ pub fn format_index_human(res: &Value) -> String {
             .as_u64()
             .or_else(|| c["supported"].as_u64())
             .unwrap_or(0);
-        let deferred = c["deferred"].as_u64().unwrap_or(0);
-        let excluded = c["excluded"].as_u64().unwrap_or(0);
-        format!("Dry run: {selected} selected · {deferred} deferred · {excluded} excluded ({elapsed_ms} ms)")
+        if let Some(cp) = res.get("catalog_preview").filter(|v| v.is_object()) {
+            let new_c = cp["would_index"].as_u64().unwrap_or(0);
+            let upg_c = cp["would_upgrade"].as_u64().unwrap_or(0);
+            let unch_c = cp["unchanged"].as_u64().unwrap_or(0);
+            let pf_c = cp["previous_failed"].as_u64().unwrap_or(0);
+            format!("Dry run: {selected} selected · {new_c} new · {upg_c} would upgrade · {unch_c} unchanged · {pf_c} previously failed ({elapsed_ms} ms)")
+        } else {
+            let deferred = c["deferred"].as_u64().unwrap_or(0);
+            let excluded = c["excluded"].as_u64().unwrap_or(0);
+            format!("Dry run: {selected} selected · {deferred} deferred · {excluded} excluded ({elapsed_ms} ms)")
+        }
     } else {
         format!("Indexed: {indexed} processed · {upgraded} upgraded · {unchanged} unchanged · {dup} duplicate · {failed} failed ({elapsed_ms} ms)")
     };
     let mut lines = vec![header];
+    if dry {
+        if let Some(cp) = res.get("catalog_preview").filter(|v| v.is_object()) {
+            if let Some(ubp) = cp["upgrade_by_plugin"]
+                .as_object()
+                .filter(|m| !m.is_empty())
+            {
+                let parts: Vec<String> = ubp
+                    .iter()
+                    .map(|(k, v)| format!("{}={}", strip_control(k), v.as_u64().unwrap_or(0)))
+                    .collect();
+                lines.push(format!("  would upgrade plugins: {}", parts.join(", ")));
+            }
+            if let Some(upaths) = cp["upgrade_paths"].as_array().filter(|a| !a.is_empty()) {
+                lines.push(format!(
+                    "  would upgrade ({}):",
+                    cp["would_upgrade"].as_u64().unwrap_or(upaths.len() as u64)
+                ));
+                for u in upaths.iter().take(10) {
+                    let p = strip_control(u["path"].as_str().unwrap_or(""));
+                    let ps: Vec<String> = u["plugins"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(strip_control)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    lines.push(format!("    - {p} [{}]", ps.join(", ")));
+                }
+            }
+            if let Some(fpaths) = cp["failed_paths"].as_array().filter(|a| !a.is_empty()) {
+                lines.push(format!(
+                    "  previously failed ({}):",
+                    cp["previous_failed"]
+                        .as_u64()
+                        .unwrap_or(fpaths.len() as u64)
+                ));
+                for f in fpaths.iter().take(10) {
+                    let p = strip_control(f["path"].as_str().unwrap_or(""));
+                    let r = strip_control(f["reason"].as_str().unwrap_or("error"));
+                    lines.push(format!("    - {p} ({r})"));
+                }
+            }
+        }
+    }
     if let Some(pr) = res["plugins_run"].as_object().filter(|m| !m.is_empty()) {
         let parts: Vec<String> = pr
             .iter()
@@ -2539,6 +2619,139 @@ pub fn format_index_human(res: &Value) -> String {
         if errs.len() > 5 {
             lines.push(format!("    ... ({} more error(s))", errs.len() - 5));
         }
+    }
+    lines.join("\n") + "\n"
+}
+
+pub fn format_status_human(res: &Value) -> String {
+    let snap = strip_control(res["snapshot"].as_str().unwrap_or(""));
+    let cov = strip_control(res["coverage"].as_str().unwrap_or("unknown"));
+    let caps: Vec<String> = res["capabilities"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(strip_control)
+                .collect()
+        })
+        .unwrap_or_default();
+    let backlog = res["backlog"].as_u64().unwrap_or(0);
+    let mut lines = vec![format!(
+        "Catalog: {snap}  coverage={cov}  capabilities=[{}]  backlog={backlog}",
+        caps.join(", ")
+    )];
+    if let Some(srcs) = res["sources"].as_array() {
+        lines.push(format!("Sources ({}):", srcs.len()));
+        for s in srcs {
+            let alias = strip_control(s["alias"].as_str().unwrap_or("?"));
+            let avail = if s["available"].as_bool() == Some(true) {
+                "available"
+            } else {
+                "offline"
+            };
+            let c = &s["counts"];
+            let idx = c["indexed"].as_u64().unwrap_or(0);
+            let unch = c["unchanged"].as_u64().unwrap_or(0);
+            let dup = c["duplicate"].as_u64().unwrap_or(0);
+            let fail = c["failed"].as_u64().unwrap_or(0);
+            let sup = c["supported"].as_u64().unwrap_or(0);
+            let last = fmt_date_prefix(s["last_complete"].as_str())
+                .map(|d| format!("  last={d}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "  - [{alias} | {avail}] supported={sup} indexed={idx} unchanged={unch} dup={dup} failed={fail}{last}"
+            ));
+        }
+    }
+    if let Some(ffs) = res["failed_files"].as_array().filter(|a| !a.is_empty()) {
+        lines.push(format!("Failed files ({}):", ffs.len()));
+        for f in ffs.iter().take(20) {
+            let alias = strip_control(f["alias"].as_str().unwrap_or("?"));
+            let path = strip_control(f["path"].as_str().unwrap_or("?"));
+            let reason = strip_control(f["reason"].as_str().unwrap_or("error"));
+            lines.push(format!("  - [{alias}] {path} ({reason})"));
+        }
+        lines.push("Next: run `sift logs --level error --human` for failure details.".to_string());
+    }
+    lines.join("\n") + "\n"
+}
+
+pub fn format_stats_human(res: &Value) -> String {
+    let snap = strip_control(res["snapshot"].as_str().unwrap_or(""));
+    let cov = strip_control(res["coverage"].as_str().unwrap_or("unknown"));
+    let assets = res["assets"].as_u64().unwrap_or(0);
+    let active_f = res["files"]["active"].as_u64().unwrap_or(0);
+    let failed_f = res["files"]["failed"].as_u64().unwrap_or(0);
+    let cur_obs = res["observations"]["current"].as_u64().unwrap_or(0);
+    let hist_obs = res["observations"]["historical"].as_u64().unwrap_or(0);
+    let dup_g = res["duplicate_groups"].as_u64().unwrap_or(0);
+    let seg_tot = res["segments"]["total"].as_u64().unwrap_or(0);
+    let seg_ocr = res["segments"]["with_ocr"].as_u64().unwrap_or(0);
+    let seg_vec = res["segments"]["with_vector"].as_u64().unwrap_or(0);
+    let mut lines = vec![
+        format!("Catalog stats: {snap}  coverage={cov}"),
+        format!("  assets:       {assets}  (files active={active_f}, failed={failed_f}, duplicate_groups={dup_g})"),
+        format!("  observations: current={cur_obs}, historical={hist_obs}"),
+        format!("  segments:     {seg_tot}  (with_ocr={seg_ocr}, with_vector={seg_vec})"),
+    ];
+    if let Some(bm) = res["by_media"].as_object().filter(|m| !m.is_empty()) {
+        let parts: Vec<String> = bm
+            .iter()
+            .map(|(k, v)| format!("{}={}", strip_control(k), v.as_u64().unwrap_or(0)))
+            .collect();
+        lines.push(format!("  by media:     {}", parts.join(", ")));
+    }
+    if let Some(bk) = res["by_kind"].as_object().filter(|m| !m.is_empty()) {
+        let parts: Vec<String> = bk
+            .iter()
+            .map(|(k, v)| format!("{}={}", strip_control(k), v.as_u64().unwrap_or(0)))
+            .collect();
+        lines.push(format!("  by kind:      {}", parts.join(", ")));
+    }
+    if let Some(bp) = res["by_plugin_version"]
+        .as_object()
+        .filter(|m| !m.is_empty())
+    {
+        let parts: Vec<String> = bp
+            .iter()
+            .map(|(k, v)| format!("{}={}", strip_control(k), v.as_u64().unwrap_or(0)))
+            .collect();
+        lines.push(format!("  by plugin:    {}", parts.join(", ")));
+    }
+    if failed_f > 0 {
+        lines.push("Next: run `sift status --human` or `sift logs --level error --human` to inspect failures.".to_string());
+    }
+    lines.join("\n") + "\n"
+}
+
+pub fn format_logs_human(res: &Value) -> String {
+    let sdb = strip_control(res["source_db"].as_str().unwrap_or("local_live"));
+    let lock = if res["active_lock"].as_bool() == Some(true) {
+        "locked"
+    } else {
+        "unlocked"
+    };
+    let Some(entries) = res["entries"].as_array() else {
+        return format!("Logs ({sdb}, {lock}): 0 entries\n");
+    };
+    if entries.is_empty() {
+        return format!("Logs ({sdb}, {lock}): 0 matching entries\n");
+    }
+    let mut lines = vec![format!("Logs ({sdb}, {lock}): {} entries", entries.len())];
+    for e in entries {
+        let at = strip_control(e["at"].as_str().unwrap_or(""));
+        let lvl = strip_control(e["level"].as_str().unwrap_or("info"));
+        let stage = strip_control(e["stage"].as_str().unwrap_or(""));
+        let path = e["path"]
+            .as_str()
+            .map(|p| format!(" {}", strip_control(p)))
+            .unwrap_or_default();
+        let msg = strip_control(e["message"].as_str().unwrap_or(""));
+        let reason = e["detail"]["reason"]
+            .as_str()
+            .map(|r| format!(" ({})", strip_control(r)))
+            .unwrap_or_default();
+        lines.push(format!("  {at} [{lvl}] {stage}{path} — {msg}{reason}"));
     }
     lines.join("\n") + "\n"
 }
@@ -3276,6 +3489,44 @@ mod tests {
         assert_eq!(
             build_fts_query("1840.00"),
             ("(\"1840.00\" OR \"1,840.00\")".to_string(), None)
+        );
+        assert_eq!(
+            build_fts_query("2450"),
+            ("(\"2450\" OR \"2,450\")".to_string(), None)
+        );
+        assert_eq!(
+            build_fts_query("12500"),
+            ("(\"12500\" OR \"12,500\")".to_string(), None)
+        );
+        assert_eq!(build_fts_query("2025"), ("\"2025\"".to_string(), None));
+        assert_eq!(build_fts_query("\"2450\""), ("\"2450\"".to_string(), None));
+        let st_h = format_status_human(&json!({
+            "snapshot": "rev_1",
+            "coverage": "partial",
+            "capabilities": ["metadata", "ocr"],
+            "backlog": 0,
+            "sources": [{"alias":"s","available":true,"counts":{"supported":2,"indexed":1,"unchanged":0,"duplicate":0,"failed":1},"last_complete":"2026-12-23T00:00:00Z"}],
+            "failed_files": [{"alias":"s","path":"bad\x1b.pdf","reason":"PdfiumError"}]
+        }));
+        assert!(
+            st_h.contains("bad.pdf (PdfiumError)") && st_h.contains("logs --level error --human")
+        );
+        let dr_h = format_index_human(&json!({
+            "dry_run": true,
+            "selected_count": 3,
+            "elapsed_ms": 5,
+            "counts": {},
+            "catalog_preview": {
+                "would_index": 0, "would_upgrade": 2, "unchanged": 1, "previous_failed": 0,
+                "upgrade_by_plugin": {"doc_marker": 2},
+                "upgrade_paths": [{"path":"a.pdf","plugins":["doc_marker"]}],
+                "failed_paths": []
+            }
+        }));
+        assert!(
+            dr_h.contains("2 would upgrade · 1 unchanged")
+                && dr_h.contains("doc_marker=2")
+                && dr_h.contains("a.pdf [doc_marker]")
         );
         assert_eq!(
             build_fts_query("$1,840.00"),

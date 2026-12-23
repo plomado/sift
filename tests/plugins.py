@@ -711,6 +711,58 @@ def main() -> None:
         rc, q6_xlg, _ = _run([sift_bin, "--home", str(q6_home), "search", "--text", "planitem", "--group-by-file", "--human"], env=no_models_env)
         assert rc == 0 and "also matched:" in q6_xlg and "#sheet=" in q6_xlg, q6_xlg
 
+        # Q-T7: catalog-aware read-only --dry-run (before plugin upgrade), status/stats/logs --human (with --json override),
+        # and bare non-year whole-dollar queries ("2450"/"12500" matching "$2,450.00"/"$12,500.00", "2025" untouched).
+        q7_src = root / "q7_src"
+        q7_home = root / "q7_home"
+        q7_pdir = root / "q7_plugins"
+        for d in (q7_src, q7_home, q7_pdir):
+            d.mkdir(mode=0o700)
+        (q7_src / "tax.txt").write_text("Form 1099-NEC 2024 payout $2,450.00\n", encoding="utf-8")
+        (q7_src / "msa.txt").write_text("Contract fee $12,500.00 effective March 2025\n", encoding="utf-8")
+        (q7_src / "bad.pdf").write_bytes(b"%PDF-1.4\n{{CORRUPT")
+        dm7 = q7_pdir / "doc_marker.py"
+        dm7.write_text(
+            "#!/usr/bin/env python3\nimport json, sys\n"
+            "VER = '1.0.0'\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == '--manifest':\n"
+            "    print(json.dumps({'id':'doc_marker','version':VER,'media':['document'],'enabled_by_default':True}))\n"
+            "    raise SystemExit(0)\n"
+            "sys.stdin.readline()\n"
+            "print(json.dumps({'ok':{'plugin_id':'doc_marker','plugin_version':VER,'records':[{'locator':{'type':'tag','name':'m'},'text':'dm_'+VER,'kinds':['unknown']}]}}))\n",
+            encoding="utf-8",
+        )
+        os.chmod(dm7, 0o700)
+        rc, _, _ = _run([sift_bin, "--home", str(q7_home), "--plugin-dir", str(q7_pdir), "index", "--source", "q7", "--root", str(q7_src)], env=no_models_env)
+        assert rc == 4
+
+        # Whole-dollar queries match comma-formatted amounts; quoted literal stays strict.
+        for qt, exp in (("2450", "tax.txt"), ("12500", "msa.txt")):
+            rc, qo, _ = _run([sift_bin, "--home", str(q7_home), "search", "--text", qt, "--fields", "id,path"], env=no_models_env)
+            assert rc == 0 and [r[1] for r in json.loads(qo)["results"]] == [exp], (qt, qo)
+        rc, ql, _ = _run([sift_bin, "--home", str(q7_home), "search", "--text", '"2450"', "--fields", "id,path"], env=no_models_env)
+        assert rc == 0 and json.loads(ql)["total"] == 0, ql
+
+        # status/stats/logs --human + --json override
+        rc, sth, _ = _run([sift_bin, "--home", str(q7_home), "status", "--human"], env=no_models_env)
+        assert rc == 0 and "bad.pdf (PdfiumError)" in sth and "logs --level error --human" in sth, sth
+        rc, st_ov, _ = _run([sift_bin, "--home", str(q7_home), "--json", "status", "--human"], env=no_models_env)
+        assert rc == 0 and json.loads(st_ov)["failed_files"][0]["path"] == "bad.pdf", st_ov
+        rc, stah, _ = _run([sift_bin, "--home", str(q7_home), "stats", "--human"], env=no_models_env)
+        assert rc == 0 and "Catalog stats:" in stah and "by plugin:" in stah, stah
+        rc, lh, _ = _run([sift_bin, "--home", str(q7_home), "logs", "--level", "error", "--human"], env=no_models_env)
+        assert rc == 0 and "bad.pdf" in lh and "PdfiumError" in lh, lh
+
+        # Bump doc_marker -> --dry-run reports exact would_upgrade, unchanged, and previous_failed read-only
+        dm7.write_text(dm7.read_text(encoding="utf-8").replace("VER = '1.0.0'", "VER = '2.0.0'"), encoding="utf-8")
+        db_sha_before = _sha256(q7_home / "catalog.sqlite3")
+        rc, drh, _ = _run([sift_bin, "--home", str(q7_home), "--plugin-dir", str(q7_pdir), "index", "--source", "q7", "--root", str(q7_src), "--dry-run", "--human"], env=no_models_env)
+        assert rc == 0 and "0 new · 2 would upgrade · 0 unchanged · 1 previously failed" in drh and "doc_marker=2" in drh and "bad.pdf (PdfiumError)" in drh, drh
+        rc, drj, _ = _run([sift_bin, "--home", str(q7_home), "--plugin-dir", str(q7_pdir), "index", "--source", "q7", "--root", str(q7_src), "--dry-run"], env=no_models_env)
+        cp = json.loads(drj)["catalog_preview"]
+        assert cp["would_upgrade"] == 2 and cp["previous_failed"] == 1 and cp["upgrade_by_plugin"] == {"doc_marker": 2}, cp
+        assert _sha256(q7_home / "catalog.sqlite3") == db_sha_before, "dry-run mutated catalog!"
+
         # 10. Originals untouched
         for name, old_sha in orig_hashes.items():
             assert _sha256(src / name) == old_sha, f"original modified: {name}"

@@ -84,9 +84,17 @@ enum Action {
     },
     /// Index one explicit directory. Reuse the same flags to resume.
     Index(ingest::Index),
-    Status,
+    Status {
+        /// Print readable catalog status and failed files instead of JSON
+        #[arg(long)]
+        human: bool,
+    },
     /// Summarize catalog counts, media, kinds, vectors, date range, and GPS
-    Stats,
+    Stats {
+        /// Print readable catalog summary instead of JSON
+        #[arg(long)]
+        human: bool,
+    },
     /// Inspect in-DB runtime logs (progress and debug events)
     Logs {
         #[arg(long)]
@@ -100,6 +108,9 @@ enum Action {
         /// For staged catalogs, read local 0700 work-dir DB directly even while sift.lock is held
         #[arg(long)]
         live: bool,
+        /// Print readable log lines instead of JSON
+        #[arg(long)]
+        human: bool,
     },
     Duplicates,
     Search(Box<SearchCli>),
@@ -886,6 +897,7 @@ fn run() -> Result<(Option<String>, Value, i32)> {
         after_id,
         limit,
         live,
+        human,
     } = cli.command
     {
         let (logs_dir, source_db, active_lock) = storage::resolve_logs_db_dir(
@@ -906,6 +918,9 @@ fn run() -> Result<(Option<String>, Value, i32)> {
             source_db,
             active_lock,
         )?;
+        if human && !cli.json {
+            return Ok((Some(query::format_logs_human(&v)), Value::Null, 0));
+        }
         return Ok((None, v, 0));
     }
     let is_staged_read =
@@ -929,8 +944,20 @@ fn run() -> Result<(Option<String>, Value, i32)> {
             }
             v
         }
-        Action::Status => query::status(&c)?,
-        Action::Stats => agent::stats(&c)?,
+        Action::Status { human } => {
+            let v = query::status(&c)?;
+            if human && !cli.json {
+                human_out = Some(query::format_status_human(&v));
+            }
+            v
+        }
+        Action::Stats { human } => {
+            let v = agent::stats(&c)?;
+            if human && !cli.json {
+                human_out = Some(query::format_stats_human(&v));
+            }
+            v
+        }
         Action::Duplicates => query::duplicates(&c)?,
         Action::Search(sc) => {
             let (mut res, matched_ids) = if let Some(spec) = &sc.fields {

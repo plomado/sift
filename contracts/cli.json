@@ -140,16 +140,16 @@
     {
       "name": "status",
       "needs_catalog": true,
-      "summary": "Report snapshot revision, source coverage, capabilities, and backlog",
-      "args": [],
-      "output": "json"
+      "summary": "Report snapshot revision, source coverage, capabilities, backlog, and failed files",
+      "args": ["--human"],
+      "output": "json by default, text with --human (unless --json)"
     },
     {
       "name": "stats",
       "needs_catalog": true,
       "summary": "Summarize asset counts by media/kind/attribute, observations (current/historical), vectors, OCR, date range, GPS, duplicates",
-      "args": [],
-      "output": "json"
+      "args": ["--human"],
+      "output": "json by default, text with --human (unless --json)"
     },
     {
       "name": "logs",
@@ -160,9 +160,10 @@
         "--level <debug|info|warn|error>",
         "--after-id <ID>",
         "--limit <1..500>",
-        "--live"
+        "--live",
+        "--human"
       ],
-      "output": "json"
+      "output": "json by default, text with --human (unless --json)"
     },
     {
       "name": "duplicates",

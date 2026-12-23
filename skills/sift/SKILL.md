@@ -21,9 +21,9 @@ sift doctor            # Probe Python worker, Tesseract, ONNX models
 ## Understand a catalog
 
 ```bash
-sift --home <STATE> status      # Snapshot rev, coverage, backlog
-sift --home <STATE> stats       # Counts by media, kind, plugin version, vectors, dates, GPS
-sift --home <STATE> logs [--run-id ID] [--level debug|info|warn|error] [--after-id N] [--limit 100] [--live]
+sift --home <STATE> status [--human]  # Snapshot rev, coverage, failed files
+sift --home <STATE> stats [--human]   # Counts by media, kind, plugin version, vectors, dates, GPS
+sift --home <STATE> logs [--run-id ID] [--level debug|info|warn|error] [--after-id N] [--limit 100] [--live] [--human]
 sift --home <STATE> duplicates  # Active duplicates by SHA-256 asset_id
 ```
 
