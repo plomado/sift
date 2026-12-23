@@ -562,6 +562,23 @@ def main() -> None:
         else:
             raise AssertionError("record_loop failed to refuse repo checkout")
 
+        # Q-T8: small-angle deskew recovers tilted receipt date cleanly without external dependencies
+        sk_im = Image.new("RGB", (820, 600), (238, 235, 226))
+        sk_dr = ImageDraw.Draw(sk_im)
+        for idx, ln in enumerate([
+            "GENERIC ROOFING",
+            "Date: 04/12/2025",
+            "Cap & flashing repair",
+            "Materials & labor   $315.00",
+            "TOTAL PAID          $315.00",
+        ]):
+            sk_dr.text((70, 80 + idx * 78), ln, fill=(125, 125, 120), font=_font(28))
+        sk_tilted = sk_im.rotate(-5, resample=Image.BICUBIC, fillcolor=(238, 235, 226))
+        ds_im, ds_deg = w["_deskew_light_doc"](sk_tilted)
+        check("deskew_detects_tilt", ds_im is not None and 3.0 <= ds_deg <= 7.0, f"deg={ds_deg}")
+        sk_txt = w["recognize"](sk_tilted)
+        check("deskew_recovers_date", "04/12/2025" in sk_txt and "315.00" in sk_txt, f"txt={sk_txt!r}")
+
     if failures:
         print(f"worker_extract FAILED ({len(failures)}):")
         for f in failures:

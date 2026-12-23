@@ -160,7 +160,7 @@ def main() -> None:
         if models_dir:
             assert new_vec == orig_vec, "existing CLIP vector must be preserved byte-for-byte across OCR upgrade!"
         ocr_vers = {r[0] for r in con.execute("SELECT plugin_version FROM asset_attributes WHERE attribute='ocr' AND status='populated'")}
-        assert ocr_vers == {"ocr/1.3.0"}, ocr_vers
+        assert ocr_vers == {"ocr/1.4.0"}, ocr_vers
         con.close()
 
         # 5. External process plugin lifecycle: v1.0.0 -> search --plugin -> v2.0.0 selective upgrade
@@ -258,7 +258,7 @@ def main() -> None:
         assert rc == 0, err
         asset_j = json.loads(out)
         assert len(asset_j["plugin_records"]) >= 1
-        assert asset_j["attributes"]["details"]["ocr"]["plugin_version"] == "ocr/1.3.0"
+        assert asset_j["attributes"]["details"]["ocr"]["plugin_version"] == "ocr/1.4.0"
         # Phase 4: --group-by-file collapses multi-page PDF hits (CLI + --fields + batch) & --human on inspect/asset
         rc, g_out, g_err = _run(
             [sift_bin, "--home", str(home), "search", "--text", "alpha beta", "--group-by-file", "--fields", "id,path,matched_segments,other_matches"],
@@ -275,7 +275,7 @@ def main() -> None:
         )
         assert rc == 0 and "also matched:" in gh_out, gh_out
         rc, ah_out, _ = _run([sift_bin, "--home", str(home), "asset", photo_sha[:12], "--human"], env=no_models_env)
-        assert rc == 0 and "Plugins on this asset:" in ah_out and "ocr/1.3.0" in ah_out, ah_out
+        assert rc == 0 and "Plugins on this asset:" in ah_out and "ocr/1.4.0" in ah_out, ah_out
         top_hit_id = g_j["results"][0][0]
         rc, ih_out, _ = _run([sift_bin, "--home", str(home), "inspect", top_hit_id, "--human"], env=no_models_env)
         assert rc == 0 and "Indexed records" in ih_out, ih_out
@@ -762,6 +762,16 @@ def main() -> None:
         cp = json.loads(drj)["catalog_preview"]
         assert cp["would_upgrade"] == 2 and cp["previous_failed"] == 1 and cp["upgrade_by_plugin"] == {"doc_marker": 2}, cp
         assert _sha256(q7_home / "catalog.sqlite3") == db_sha_before, "dry-run mutated catalog!"
+
+        # Q-T8: text score in search --human, 'indexed record' label in why --human, partial reason in status --human,
+        # and opt-in plugin preservation note in plugins --human.
+        rc, q8_sh, _ = _run([sift_bin, "--home", str(q7_home), "search", "--text", "2450", "--human"], env=no_models_env)
+        assert rc == 0 and "[score " in q8_sh, q8_sh
+        q8_hit8 = q8_sh.split("[hit:", 1)[1].split()[0]
+        rc, q8_wh, _ = _run([sift_bin, "--home", str(q7_home), "why", q8_hit8, "--human"], env=no_models_env)
+        assert rc == 0 and "indexed record" in q8_wh and "filter match" not in q8_wh, q8_wh
+        rc, q8_st, _ = _run([sift_bin, "--home", str(q7_home), "status", "--human"], env=no_models_env)
+        assert rc == 0 and "(partial: has failures)" in q8_st, q8_st
 
         # 10. Originals untouched
         for name, old_sha in orig_hashes.items():

@@ -2009,8 +2009,15 @@ pub fn format_hits_human(res: &Value) -> String {
                 } else {
                     String::new()
                 };
+                let score_tag = match (h["score_type"].as_str(), h["score"].as_f64()) {
+                    (Some("text_rank"), Some(sc)) => format!("  [score {sc:.3}]"),
+                    _ => String::new(),
+                };
                 if let Some(why) = h["match_reason"].as_str() {
-                    lines.push(format!("    why: {}{id_tag}", strip_control(why)));
+                    lines.push(format!(
+                        "    why: {}{score_tag}{id_tag}",
+                        strip_control(why)
+                    ));
                 } else if !id_tag.is_empty() {
                     lines.push(format!("    id: {}", id_tag.trim_start()));
                 }
@@ -2332,6 +2339,14 @@ pub fn format_plugins_human(res: &Value) -> String {
             "\nNote: all {total_stale} stale record(s) belong to historical/lost assets and will not be re-run by index."
         ));
     }
+    let has_indexed_opt_in = arr.iter().any(|p| {
+        p["kind"] == "external"
+            && p["enabled_by_default"].as_bool() != Some(true)
+            && p["indexed_assets"].as_i64().unwrap_or(0) > 0
+    });
+    if has_indexed_opt_in {
+        lines.push("Note: omitting an opt-in plugin on later index runs preserves its already-indexed records.".to_string());
+    }
     if let Some(refused) = res["refused_unproven"].as_array() {
         let names: Vec<&str> = refused.iter().filter_map(Value::as_str).collect();
         if !names.is_empty() {
@@ -2410,7 +2425,8 @@ pub fn format_inspect_human(res: &Value) -> String {
         strip_control(hit["asset_id"].as_str().unwrap_or(""))
     ));
     if let Some(why) = hit["match_reason"].as_str() {
-        lines.push(format!("  why:      {}", strip_control(why)));
+        let label = strip_control(why).replacen("filter match", "indexed record", 1);
+        lines.push(format!("  why:      {label}"));
     }
     let cur_locs = res["locations"]["current"]
         .as_array()
@@ -2665,8 +2681,32 @@ pub fn format_status_human(res: &Value) -> String {
             let last = fmt_date_prefix(s["last_complete"].as_str())
                 .map(|d| format!("  last={d}"))
                 .unwrap_or_default();
+            let mut reasons = Vec::new();
+            if c["partial"].as_u64().unwrap_or(0) > 0 {
+                reasons.push("subset/single-file scan");
+            }
+            if fail > 0 {
+                reasons.push("has failures");
+            }
+            if c["filtered_out"].as_u64().unwrap_or(0) > 0 {
+                reasons.push("filtered");
+            }
+            if c["deferred"].as_u64().unwrap_or(0) > 0 {
+                reasons.push("deferred");
+            }
+            if c["walk_errors"].as_u64().unwrap_or(0) > 0 {
+                reasons.push("walk errors");
+            }
+            if c["unsupported"].as_u64().unwrap_or(0) > 0 {
+                reasons.push("unsupported files");
+            }
+            let partial_note = if !reasons.is_empty() {
+                format!("  (partial: {})", reasons.join(", "))
+            } else {
+                String::new()
+            };
             lines.push(format!(
-                "  - [{alias} | {avail}] supported={sup} indexed={idx} unchanged={unch} dup={dup} failed={fail}{last}"
+                "  - [{alias} | {avail}] supported={sup} indexed={idx} unchanged={unch} dup={dup} failed={fail}{last}{partial_note}"
             ));
         }
     }
@@ -2801,7 +2841,8 @@ pub fn format_why_human(res: &Value) -> String {
         strip_control(hit["asset_id"].as_str().unwrap_or(""))
     ));
     if let Some(why) = hit["match_reason"].as_str() {
-        lines.push(format!("  why:      {}", strip_control(why)));
+        let label = strip_control(why).replacen("filter match", "indexed record", 1);
+        lines.push(format!("  why:      {label}"));
     }
     if let Some(ev) = hit["evidence"].as_array() {
         lines.push("Evidence:".to_string());

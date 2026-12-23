@@ -164,6 +164,64 @@ def _is_financial_text(text):
     )
 
 
+def _deskew_light_doc(im):
+    """Estimate small document skew (-10..+10 deg) via horizontal ink-row projection variance."""
+    gray = ImageOps.grayscale(im)
+    w, h = gray.size
+    if w < 120 or h < 80:
+        return None, 0.0
+    scale = min(1.0, 420.0 / float(w))
+    small = gray.resize((max(32, int(w * scale)), max(32, int(h * scale))), Image.Resampling.BILINEAR)
+    px_sorted = sorted(small.getdata())
+    if not px_sorted:
+        return None, 0.0
+    bg = px_sorted[int(len(px_sorted) * 0.90)]
+    thresh = max(40, bg - 25)
+    sw, sh = small.size
+    ink = [1 if p < thresh else 0 for p in small.getdata()]
+    ink_ratio = sum(ink) / float(len(ink))
+    if not (0.002 <= ink_ratio <= 0.45):
+        return None, 0.0
+    mask = Image.new("L", (sw, sh))
+    mask.putdata([255 if v else 0 for v in ink])
+
+    def row_var(angle):
+        rot = mask.rotate(angle, resample=Image.Resampling.NEAREST, fillcolor=0)
+        data = list(rot.getdata())
+        row_sums = [sum(data[r * sw : (r + 1) * sw]) for r in range(sh)]
+        mean = sum(row_sums) / float(sh)
+        return sum((x - mean) ** 2 for x in row_sums) / float(sh)
+
+    zero_v = row_var(0)
+    if zero_v <= 0.0:
+        return None, 0.0
+    best_a, best_v = 0, zero_v
+    for deg in (-10, -8, -6, -4, -2, 2, 4, 6, 8, 10):
+        v = row_var(deg)
+        if v > best_v:
+            best_a, best_v = deg, v
+    if abs(best_a) < 2 or best_v <= zero_v * 1.30:
+        return None, 0.0
+    # Fine 1-degree refinement around best coarse angle
+    fin_a, fin_v = best_a, best_v
+    for deg in (best_a - 1, best_a + 1):
+        if -12 <= deg <= 12 and deg != 0:
+            v = row_var(deg)
+            if v > fin_v:
+                fin_a, fin_v = deg, v
+    fill_rgb = (bg, bg, bg) if im.mode == "RGB" else bg
+    return im.rotate(fin_a, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=fill_rgb), float(fin_a)
+
+
+def _ocr_date_count(text):
+    return len(re.findall(r"\b(?:0?[1-9]|1[0-2])/(?:0?[1-9]|[12]\d|3[01])/(?:\d{2}|\d{4})\b", text))
+
+
+def _ocr_noise_count(text):
+    # Count isolated single letters unlikely to be English words (excludes A/I and single digits).
+    return len(re.findall(r"\b[b-hj-zB-HJ-Z]\b", text))
+
+
 def recognize(im):
     # Detect dark-background slates/frames and invert + autocontrast for Tesseract.
     probe = ImageOps.grayscale(im)
@@ -178,6 +236,26 @@ def recognize(im):
     # Preserve fast baseline selection on light backgrounds: sparse mode first, then raw block mode on financial scans.
     work_im = im
     sparse = ocr_pass(work_im, "11")
+    # Small-angle deskew recovery: only on light document-like pages when row projection clearly peaks off-axis.
+    if _looks_like_light_document(work_im):
+        deskew_im, skew_deg = _deskew_light_doc(work_im)
+        if deskew_im is not None and abs(skew_deg) >= 2.0:
+            ds_txt = ocr_pass(deskew_im, "11")
+            base_q = (
+                _ocr_signal_score(sparse)[:2],
+                _ocr_date_count(sparse),
+                -_ocr_noise_count(sparse),
+                _ocr_word_score(sparse),
+            )
+            ds_q = (
+                _ocr_signal_score(ds_txt)[:2],
+                _ocr_date_count(ds_txt),
+                -_ocr_noise_count(ds_txt),
+                _ocr_word_score(ds_txt),
+            )
+            if ds_q[:3] >= base_q[:3] and ds_q[3] >= max(3, int(base_q[3] * 0.85)):
+                sparse = ds_txt
+                work_im = deskew_im
     # Rotated-scan recovery: only on light document-like pages when baseline OCR is sparse/garbled.
     base_words = _ocr_word_score(sparse)
     base_alnum = sum(ch.isalnum() for ch in sparse)
