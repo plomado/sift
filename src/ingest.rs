@@ -1568,9 +1568,10 @@ fn is_plugin_up_to_date(
     let Some(expected) = registry.active_version(plugin_id) else {
         return false;
     };
-    versions
-        .get(plugin_id)
-        .is_some_and(|(st, ver)| st == "populated" && ver == expected)
+    versions.get(plugin_id).is_some_and(|(st, ver)| {
+        ver == expected
+            && (st == "populated" || (registry.is_external(plugin_id) && st == "failed"))
+    })
 }
 
 fn record_na_attrs(
@@ -2426,6 +2427,7 @@ pub fn index(
     let mut processed_new: u64 = 0;
     let mut deferred: i64 = 0;
     let mut had_file_io_error = false;
+    let mut had_plugin_failure = false;
     let mut plugin_upgrades: i64 = 0;
     let mut plugins_run: BTreeMap<String, i64> = BTreeMap::new();
     let now = storage::now_iso();
@@ -2743,12 +2745,16 @@ pub fn index(
                         Ok(out) => external_outputs.push(out),
                         Err(e) => {
                             let msg: String = e.to_string().chars().take(160).collect();
-                            external_failures.push((ext_id.clone(), msg.clone()));
-                            if reason.is_none() {
-                                reason = Some(msg);
-                            }
+                            external_failures.push((ext_id.clone(), msg));
                         }
                     }
+                }
+                // Isolate external plugin failures whenever core extraction, an existing asset,
+                // or another external plugin succeeded — never discard a valid searchable file.
+                let has_healthy_data =
+                    data.is_some() || existing_asset.is_some() || !external_outputs.is_empty();
+                if !external_failures.is_empty() && !has_healthy_data {
+                    reason = Some(external_failures[0].1.clone());
                 }
             }
             if let Some(err) = &reason {
@@ -2850,6 +2856,7 @@ pub fn index(
             *plugins_run.entry(ext_out.plugin_id.clone()).or_insert(0) += 1;
         }
         if !external_failures.is_empty() {
+            had_plugin_failure = true;
             for (ext_id, err_msg) in &external_failures {
                 let pver = registry.active_version(ext_id).unwrap_or("unknown");
                 tx.execute(
@@ -2860,6 +2867,24 @@ pub fn index(
                      plugin_id=excluded.plugin_id,plugin_version=excluded.plugin_version",
                     params![hash, ext_id, pver, now, err_msg],
                 )?;
+                if reason.is_none() {
+                    if errors.len() < MAX_ENUM_ERRORS {
+                        errors.push(json!({"path": rel, "plugin_id": ext_id, "reason": err_msg}));
+                    }
+                    log_event(
+                        &tx,
+                        &run_id,
+                        "warn",
+                        "plugin_failed",
+                        Some(&alias),
+                        Some(rel),
+                        Some(&hash),
+                        "external plugin failed; healthy core records preserved",
+                        Some(
+                            json!({"plugin_id": ext_id, "plugin_version": pver, "reason": err_msg}),
+                        ),
+                    )?;
+                }
             }
         }
         if !upgraded_from.is_empty() && reason.is_none() {
@@ -3122,7 +3147,7 @@ pub fn index(
         }
     }
 
-    let code = if counts["failed"] != 0 || !enumeration_complete {
+    let code = if counts["failed"] != 0 || had_plugin_failure || !enumeration_complete {
         4
     } else {
         0

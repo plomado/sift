@@ -146,6 +146,15 @@ def _ocr_word_score(text):
     return len(re.findall(r"\b[A-Za-z]{3,}\b", text))
 
 
+def _ocr_clean_word_score(text):
+    # Count ASCII alpha words with natural casing (all-lower, ALL-UPPER, or Title) to reject upside-down gibberish.
+    count = 0
+    for w in re.findall(r"\b[A-Za-z]{3,}\b", text):
+        if w.islower() or w.isupper() or (w[0].isupper() and w[1:].islower()):
+            count += 1
+    return count
+
+
 def _ocr_signal_score(text):
     kinds, ev = classify(text)
     has_kind = 1 if any(k != "unknown" for k in kinds) else 0
@@ -262,15 +271,22 @@ def recognize(im):
                 work_im = deskew_im
     # Rotated-scan recovery: only on light document-like pages when baseline OCR is sparse/garbled.
     base_words = _ocr_word_score(sparse)
+    base_clean = _ocr_clean_word_score(sparse)
     base_alnum = sum(ch.isalnum() for ch in sparse)
     if (base_alnum < 15 or base_words < 3) and _looks_like_light_document(work_im):
-        best_rot = (base_words, sparse, work_im)
+        best_rot = ((base_clean, base_words), sparse, work_im)
         for deg in (90, 180, 270):
             rot_im = im.rotate(deg, expand=True)
             rot_txt = ocr_pass(rot_im, "11")
             rot_words = _ocr_word_score(rot_txt)
-            if rot_words >= 4 and (rot_words > best_rot[0] + 2 or rot_words >= max(4, best_rot[0] * 2)):
-                best_rot = (rot_words, rot_txt, rot_im)
+            rot_clean = _ocr_clean_word_score(rot_txt)
+            rot_key = (rot_clean, rot_words)
+            if rot_words >= 4 and rot_clean >= 3 and (
+                rot_clean > best_rot[0][0] + 2
+                or (best_rot[0][0] == 0 and rot_clean >= 3)
+                or (rot_key > best_rot[0] and rot_words >= max(4, best_rot[0][1] * 2))
+            ):
+                best_rot = (rot_key, rot_txt, rot_im)
         if best_rot[2] is not work_im:
             sparse = best_rot[1]
             work_im = best_rot[2]

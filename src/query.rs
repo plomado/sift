@@ -154,11 +154,49 @@ pub fn status(c: &Connection) -> Result<Value> {
             }));
         }
     }
+    let mut failed_plugins = vec![];
+    let mut failed_plugins_total: i64 = 0;
+    if has_table(c, "asset_attributes") {
+        let has_plugin_cols = c
+            .prepare("SELECT plugin_id, plugin_version FROM asset_attributes LIMIT 0")
+            .is_ok();
+        if has_plugin_cols {
+            failed_plugins_total = scalar(
+                c,
+                "SELECT count(*) FROM asset_attributes WHERE status='failed'",
+            )?;
+            if failed_plugins_total > 0 {
+                let mut pst = c.prepare(
+                    "SELECT a.attribute, a.plugin_version, a.detail,
+                            (SELECT f.alias FROM files f WHERE f.hash=a.hash AND f.present=1 ORDER BY f.alias, f.path LIMIT 1),
+                            (SELECT f.path FROM files f WHERE f.hash=a.hash AND f.present=1 ORDER BY f.alias, f.path LIMIT 1)
+                     FROM asset_attributes a
+                     WHERE a.status='failed'
+                     ORDER BY a.attribute, a.hash LIMIT 20",
+                )?;
+                let mut pr = pst.query([])?;
+                while let Some(r) = pr.next()? {
+                    failed_plugins.push(json!({
+                        "plugin_id": r.get::<_, String>(0)?,
+                        "plugin_version": r.get::<_, String>(1)?,
+                        "reason": r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                        "alias": r.get::<_, Option<String>>(3)?,
+                        "path": r.get::<_, Option<String>>(4)?
+                    }));
+                }
+                partial = true;
+            }
+        }
+    }
     let mut obj = json!({"snapshot":snapshot(c)?,"coverage":if partial{"partial"}else{"complete"},"sources":list,"capabilities":capabilities,
     "backlog":scalar(c,"SELECT count(*) FROM sources WHERE running=1")?});
     if !failed_files.is_empty() {
         obj["failed_files"] = Value::Array(failed_files);
         obj["failed_files_total"] = json!(failed_files_total);
+    }
+    if !failed_plugins.is_empty() {
+        obj["failed_plugins"] = Value::Array(failed_plugins);
+        obj["failed_plugins_total"] = json!(failed_plugins_total);
     }
     Ok(obj)
 }
@@ -907,6 +945,7 @@ pub fn plugins_with_home(
         let mut active_stale_assets: i64 = 0;
         let mut historical_stale_assets: i64 = 0;
         let mut indexed_assets: i64 = 0;
+        let mut failed_assets: i64 = 0;
         if let Some(conn) = c {
             if has_table(conn, "asset_attributes") {
                 let has_obs = has_table(conn, "observations");
@@ -916,32 +955,41 @@ pub fn plugins_with_home(
                 if has_plugin_cols {
                     let sql = if has_obs {
                         "SELECT CASE WHEN a.plugin_version!='' THEN a.plugin_version ELSE a.extractor END,
+                                a.status,
                                 count(*),
                                 COALESCE(SUM(CASE WHEN EXISTS(
                                     SELECT 1 FROM observations o WHERE o.hash=a.hash AND o.status='current'
                                 ) THEN 1 ELSE 0 END), 0)
                          FROM asset_attributes a
-                         WHERE (a.plugin_id=?1 OR (a.plugin_id='' AND a.attribute=?1)) AND a.status='populated'
-                         GROUP BY 1 ORDER BY 1"
+                         WHERE (a.plugin_id=?1 OR (a.plugin_id='' AND a.attribute=?1)) AND a.status IN ('populated','failed')
+                         GROUP BY 1, 2 ORDER BY 1, 2"
                     } else {
-                        "SELECT CASE WHEN plugin_version!='' THEN plugin_version ELSE extractor END, count(*), count(*)
+                        "SELECT CASE WHEN plugin_version!='' THEN plugin_version ELSE extractor END, status, count(*), count(*)
                          FROM asset_attributes
-                         WHERE (plugin_id=?1 OR (plugin_id='' AND attribute=?1)) AND status='populated'
-                         GROUP BY 1 ORDER BY 1"
+                         WHERE (plugin_id=?1 OR (plugin_id='' AND attribute=?1)) AND status IN ('populated','failed')
+                         GROUP BY 1, 2 ORDER BY 1, 2"
                     };
                     let mut st = conn.prepare(sql)?;
                     let mut rr = st.query([&spec.id])?;
                     while let Some(r) = rr.next()? {
                         let ver: String = r.get(0)?;
-                        let cnt: i64 = r.get(1)?;
-                        let active_cnt: i64 = r.get(2)?;
-                        indexed_assets += cnt;
+                        let status: String = r.get(1)?;
+                        let cnt: i64 = r.get(2)?;
+                        let active_cnt: i64 = r.get(3)?;
+                        if status == "populated" {
+                            indexed_assets += cnt;
+                        } else if status == "failed" {
+                            failed_assets += cnt;
+                        }
                         if ver != spec.version {
                             stale_assets += cnt;
                             active_stale_assets += active_cnt;
                             historical_stale_assets += cnt - active_cnt;
                         }
-                        version_counts.insert(ver, json!(cnt));
+                        version_counts
+                            .entry(ver)
+                            .and_modify(|v| *v = json!(v.as_i64().unwrap_or(0) + cnt))
+                            .or_insert_with(|| json!(cnt));
                     }
                 } else {
                     let sql = if has_obs {
@@ -986,6 +1034,9 @@ pub fn plugins_with_home(
             entry["stale_assets"] = json!(stale_assets);
             entry["active_stale_assets"] = json!(active_stale_assets);
             entry["historical_stale_assets"] = json!(historical_stale_assets);
+            if failed_assets > 0 {
+                entry["failed_assets"] = json!(failed_assets);
+            }
             entry["indexed_by_version"] = Value::Object(version_counts);
         }
         list_out.push(entry);
@@ -2212,7 +2263,11 @@ pub fn format_plugins_human(res: &Value) -> String {
                         }
                     }
                 }
-                format!("  indexed={idx} stale={st}{hist_note}{stored_note}")
+                let fail_note = match p.get("failed_assets").and_then(Value::as_i64) {
+                    Some(f) if f > 0 => format!(" failed={f}"),
+                    _ => String::new(),
+                };
+                format!("  indexed={idx} stale={st}{fail_note}{hist_note}{stored_note}")
             }
             _ => String::new(),
         };
@@ -2492,7 +2547,19 @@ pub fn format_inspect_human(res: &Value) -> String {
             let attr_s = strip_control(attr);
             let st = strip_control(info["status"].as_str().unwrap_or(""));
             let pv = strip_control(info["plugin_version"].as_str().unwrap_or(""));
-            lines.push(format!("  - {attr_s:<16} {st:<15} {pv}"));
+            let err_note = if st == "failed" {
+                info["detail"]
+                    .as_str()
+                    .filter(|d| !d.is_empty())
+                    .map(|d| {
+                        let clipped: String = strip_control(d).chars().take(120).collect();
+                        format!("  ({clipped})")
+                    })
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            lines.push(format!("  - {attr_s:<16} {st:<15} {pv}{err_note}"));
         }
     }
     if let Some(recs) = res["plugin_records"].as_array().filter(|a| !a.is_empty()) {
@@ -2714,6 +2781,31 @@ pub fn format_status_human(res: &Value) -> String {
             };
             lines.push(format!(
                 "  - [{alias} | {avail}] supported={sup} indexed={idx} unchanged={unch} dup={dup} failed={fail}{last}{partial_note}"
+            ));
+        }
+    }
+    if let Some(fps) = res["failed_plugins"].as_array().filter(|a| !a.is_empty()) {
+        let total_fp = res["failed_plugins_total"]
+            .as_u64()
+            .unwrap_or(fps.len() as u64);
+        lines.push(format!("Failed plugins on indexed files ({total_fp}):"));
+        for f in fps.iter().take(20) {
+            let pid = strip_control(f["plugin_id"].as_str().unwrap_or("?"));
+            let pver = strip_control(f["plugin_version"].as_str().unwrap_or(""));
+            let alias = f["alias"].as_str().map(strip_control).unwrap_or_default();
+            let path = f["path"].as_str().map(strip_control).unwrap_or_default();
+            let reason = strip_control(f["reason"].as_str().unwrap_or("error"));
+            let loc = if !alias.is_empty() && !path.is_empty() {
+                format!("[{alias}] {path}")
+            } else {
+                "<historical/offline asset>".to_string()
+            };
+            lines.push(format!("  - {loc} [{pid} {pver}] ({reason})"));
+        }
+        if total_fp > fps.len().min(20) as u64 {
+            lines.push(format!(
+                "  ... ({} more failed plugin record(s))",
+                total_fp - fps.len().min(20) as u64
             ));
         }
     }
@@ -2946,7 +3038,19 @@ pub fn format_asset_human(res: &Value) -> String {
             let attr_s = strip_control(attr);
             let st = strip_control(info["status"].as_str().unwrap_or(""));
             let pv = strip_control(info["plugin_version"].as_str().unwrap_or(""));
-            lines.push(format!("  - {attr_s:<16} {st:<15} {pv}"));
+            let err_note = if st == "failed" {
+                info["detail"]
+                    .as_str()
+                    .filter(|d| !d.is_empty())
+                    .map(|d| {
+                        let clipped: String = strip_control(d).chars().take(120).collect();
+                        format!("  ({clipped})")
+                    })
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            lines.push(format!("  - {attr_s:<16} {st:<15} {pv}{err_note}"));
         }
     }
     if let Some(segs) = res["segments"].as_array().filter(|a| !a.is_empty()) {

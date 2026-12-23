@@ -583,6 +583,19 @@ def main() -> None:
             ds_m, deg_m = w["_deskew_light_doc"](conv_im)
             check(f"deskew_mode_{mode}", ds_m is not None and ds_m.mode == "RGB" and 2.0 <= abs(deg_m) <= 10.0, f"mode={ds_m.mode if ds_m else None} deg={deg_m}")
 
+        # Q-T9: 90-deg rotated low-contrast scan chooses right-side-up text over upside-down gibberish
+        r90_im = Image.new("RGB", (1275, 1650), (235, 234, 228))
+        r90_dr = ImageDraw.Draw(r90_im)
+        for idx, ln in enumerate([
+            "SECTION 9 - CANCELLATION AND ARBITRATION",
+            "Primary Contact: Maya Lin",
+            "Cancellation penalty $950.00 if terminated within 15 days.",
+            "All disputes resolved by arbitration in Travis County, Texas.",
+        ]):
+            r90_dr.text((90, 220 + idx * 105), ln, fill=(135, 135, 130), font=_font(32))
+        r90_txt = w["recognize"](r90_im.rotate(90, expand=True))
+        check("rot90_picks_upright", "Maya Lin" in r90_txt and "Travis County" in r90_txt, f"txt={r90_txt!r}")
+
     if failures:
         print(f"worker_extract FAILED ({len(failures)}):")
         for f in failures:

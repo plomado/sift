@@ -160,7 +160,7 @@ def main() -> None:
         if models_dir:
             assert new_vec == orig_vec, "existing CLIP vector must be preserved byte-for-byte across OCR upgrade!"
         ocr_vers = {r[0] for r in con.execute("SELECT plugin_version FROM asset_attributes WHERE attribute='ocr' AND status='populated'")}
-        assert ocr_vers == {"ocr/1.4.0"}, ocr_vers
+        assert ocr_vers == {"ocr/1.5.0"}, ocr_vers
         con.close()
 
         # 5. External process plugin lifecycle: v1.0.0 -> search --plugin -> v2.0.0 selective upgrade
@@ -258,7 +258,7 @@ def main() -> None:
         assert rc == 0, err
         asset_j = json.loads(out)
         assert len(asset_j["plugin_records"]) >= 1
-        assert asset_j["attributes"]["details"]["ocr"]["plugin_version"] == "ocr/1.4.0"
+        assert asset_j["attributes"]["details"]["ocr"]["plugin_version"] == "ocr/1.5.0"
         # Phase 4: --group-by-file collapses multi-page PDF hits (CLI + --fields + batch) & --human on inspect/asset
         rc, g_out, g_err = _run(
             [sift_bin, "--home", str(home), "search", "--text", "alpha beta", "--group-by-file", "--fields", "id,path,matched_segments,other_matches"],
@@ -275,7 +275,7 @@ def main() -> None:
         )
         assert rc == 0 and "also matched:" in gh_out, gh_out
         rc, ah_out, _ = _run([sift_bin, "--home", str(home), "asset", photo_sha[:12], "--human"], env=no_models_env)
-        assert rc == 0 and "Plugins on this asset:" in ah_out and "ocr/1.4.0" in ah_out, ah_out
+        assert rc == 0 and "Plugins on this asset:" in ah_out and "ocr/1.5.0" in ah_out, ah_out
         top_hit_id = g_j["results"][0][0]
         rc, ih_out, _ = _run([sift_bin, "--home", str(home), "inspect", top_hit_id, "--human"], env=no_models_env)
         assert rc == 0 and "Indexed records" in ih_out, ih_out
@@ -776,6 +776,54 @@ def main() -> None:
         assert rc == 0 and "(partial: has failures)" in q8_st, q8_st
         rc, q8_ph, _ = _run([sift_bin, "--home", str(q5_home), "--plugin-dir", str(q5_pdir), "plugins", "--human"], env=no_models_env)
         assert rc == 0 and "omitting an opt-in plugin on later index runs preserves its already-indexed records" in q8_ph, q8_ph
+
+        # Q-T9: external plugin failure isolation (file remains searchable via native_text),
+        # surfaced in status/plugins/inspect --human, cached at same version, and auto-retried on version bump.
+        q9_src = root / "q9_src"
+        q9_home = root / "q9_home"
+        q9_pdir = root / "q9_plugins"
+        for d in (q9_src, q9_home, q9_pdir):
+            d.mkdir(mode=0o700)
+        (q9_src / "good_doc.txt").write_text("Alpha healthy doc\n", encoding="utf-8")
+        (q9_src / "weird_doc.txt").write_text("Brightline Electric Priya Nair $1,375.00\n", encoding="utf-8")
+        ip = q9_pdir / "inv_cls.py"
+        ip.write_text(
+            "#!/usr/bin/env python3\nimport json, sys\n"
+            "VER = '1.0.0'\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == '--manifest':\n"
+            "    print(json.dumps({'id':'inv_cls','version':VER,'media':['document'],'enabled_by_default':True}))\n"
+            "    raise SystemExit(0)\n"
+            "req = json.loads(sys.stdin.readline())\n"
+            "if VER == '1.0.0' and 'weird_doc' in req.get('path', ''):\n"
+            "    print(json.dumps({'error':'unsupported_layout'}))\n"
+            "    raise SystemExit(0)\n"
+            "print(json.dumps({'ok':{'plugin_id':'inv_cls','plugin_version':VER,'records':[{'locator':{'type':'tag','name':'cls'},'text':'ic_'+VER,'kinds':['unknown']}]}}))\n",
+            encoding="utf-8",
+        )
+        os.chmod(ip, 0o700)
+        rc, q9_i, _ = _run([sift_bin, "--home", str(q9_home), "--plugin-dir", str(q9_pdir), "index", "--source", "q9", "--root", str(q9_src), "--human"], env=no_models_env)
+        assert rc == 4 and "2 processed" in q9_i and "0 failed" in q9_i, q9_i
+        # weird_doc.txt MUST still be searchable via native_text!
+        rc, q9_s, _ = _run([sift_bin, "--home", str(q9_home), "search", "--text", "priya 1375", "--human"], env=no_models_env)
+        assert rc == 0 and "weird_doc.txt" in q9_s, q9_s
+        q9_h8 = q9_s.split("[hit:", 1)[1].split()[0]
+        rc, q9_ins, _ = _run([sift_bin, "--home", str(q9_home), "inspect", q9_h8, "--human"], env=no_models_env)
+        assert rc == 0 and "inv_cls" in q9_ins and "failed" in q9_ins and "unsupported_layout" in q9_ins, q9_ins
+        rc, q9_st, _ = _run([sift_bin, "--home", str(q9_home), "--plugin-dir", str(q9_pdir), "status", "--human"], env=no_models_env)
+        assert rc == 0 and "Failed plugins on indexed files (1):" in q9_st and "weird_doc.txt" in q9_st and "inv_cls" in q9_st, q9_st
+        rc, q9_pl, _ = _run([sift_bin, "--home", str(q9_home), "--plugin-dir", str(q9_pdir), "plugins", "--human"], env=no_models_env)
+        assert rc == 0 and "failed=1" in q9_pl, q9_pl
+        # Re-running at same v1.0.0 must NOT endlessly retry inv_cls
+        rc, q9_re, _ = _run([sift_bin, "--home", str(q9_home), "--plugin-dir", str(q9_pdir), "index", "--source", "q9", "--root", str(q9_src), "--human"], env=no_models_env)
+        assert rc == 0 and "2 unchanged" in q9_re, q9_re
+        # Bumping inv_cls to v2.0.0 auto-retries BOTH good_doc and weird_doc and clears failed_plugins!
+        ip.write_text(ip.read_text(encoding="utf-8").replace("VER = '1.0.0'", "VER = '2.0.0'"), encoding="utf-8")
+        rc, q9_ps, _ = _run([sift_bin, "--home", str(q9_home), "--plugin-dir", str(q9_pdir), "plugins", "--stale", "--human"], env=no_models_env)
+        assert rc == 0 and "stale=2" in q9_ps and "failed=1" in q9_ps, q9_ps
+        rc, q9_up, _ = _run([sift_bin, "--home", str(q9_home), "--plugin-dir", str(q9_pdir), "index", "--source", "q9", "--root", str(q9_src), "--human"], env=no_models_env)
+        assert rc == 0 and "inv_cls=2" in q9_up and "native_text" not in q9_up, q9_up
+        rc, q9_st2, _ = _run([sift_bin, "--home", str(q9_home), "status", "--human"], env=no_models_env)
+        assert rc == 0 and "Failed plugins" not in q9_st2 and "coverage=complete" in q9_st2, q9_st2
 
         # 10. Originals untouched
         for name, old_sha in orig_hashes.items():
