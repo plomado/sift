@@ -1,4 +1,4 @@
-"""CLI entry point for the reusable Sift 350-file benchmark harness (v2.0.0, non-content output only)."""
+"""CLI entry point for the reusable Sift 350-file benchmark harness (non-content output only)."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ def _print_json(payload: dict) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="tools/benchmark.py",
-        description="Reusable, local-only, content-isolated 350-file Sift benchmark harness (v2.0.0).",
+        description=f"Reusable, local-only, content-isolated 350-file Sift benchmark harness (v{HARNESS_VERSION}).",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 

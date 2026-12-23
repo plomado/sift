@@ -836,7 +836,12 @@ def _generate_dev_or_val_split(
         if i % 3 == 0:
             msg.add_attachment(f"row,val\na,{i}\n".encode("utf-8"), maintype="text", subtype="csv", filename=f"att_{i}.csv")
         (out_dir / fname).write_bytes(msg.as_bytes())
-        register(fname, "email", f"{split}_eml_{'mime' if i % 3 == 0 else 'plain'}", "layout_eml_plain_csv", "scenario_notice_email_v1", "bp_eml_notice_v1", USEFULNESS_TIERS[i % 3], expected_media="other")
+        register(
+            fname, "email", f"{split}_eml_{'mime' if i % 3 == 0 else 'plain'}",
+            "layout_eml_plain_csv", "scenario_notice_email_v1", "bp_eml_notice_v1",
+            USEFULNESS_TIERS[i % 3], expected_media="email", expected_kinds=["email"],
+            query_phrases=[f"{phrase_tag}EML{i + 601}"],
+        )
 
     # 7. audio
     for i in range(SPLIT_COUNTS["audio"][idx_split]):
@@ -868,36 +873,57 @@ def _generate_dev_or_val_split(
             p.write_text(f'<?xml version="1.0"?><record id="{phrase_tag}{i}" split="{split}"><n>{i}</n></record>\n', encoding="utf-8")
         else:
             _write_xlsx(p, [("Bench", [["id", "value"], [f"{phrase_tag}{i}", str(100 + i)]])])
-        register(fname, "structured_web", f"{split}_struct_{ext.lstrip('.')}", "layout_struct_flat_v1", "scenario_flat_tabular_v1", "bp_struct_flat_v1", USEFULNESS_TIERS[i % 3], expected_media="other")
+        struct_kind = "spreadsheet" if ext in (".csv", ".xlsx") else ("webpage" if ext == ".html" else "structured")
+        register(
+            fname, "structured_web", f"{split}_struct_{ext.lstrip('.')}",
+            "layout_struct_flat_v1", "scenario_flat_tabular_v1", "bp_struct_flat_v1",
+            USEFULNESS_TIERS[i % 3], expected_media="document", expected_kinds=[struct_kind],
+            query_phrases=[f"{phrase_tag}{i}"],
+        )
 
     # 9. archive_binary
     n_arc = SPLIT_COUNTS["archive_binary"][idx_split]
     for i in range(n_arc):
+        arc_member = None
         if i == n_arc - 1:
             fname = next_name(".bin")
             (out_dir / fname).write_bytes(b"" if is_dev else b"\x00")
             tpl = f"{split}_{'zero' if is_dev else 'tiny'}_byte"
+            arc_media = "other"
         elif i < 3:
             ext = (".bin", ".zip", "")[i % 3]
             fname = next_name(ext)
             payload = rng.randbytes((1_400_000 if is_dev else 1_550_000) + i * 180_000)
             if ext == ".zip":
+                arc_member = f"{prefix}_blob_{i}.dat"
                 with zipfile.ZipFile(out_dir / fname, "w", compression=zipfile.ZIP_STORED) as zf:
-                    zf.writestr("blob.dat", payload)
+                    zf.writestr(arc_member, payload)
+                arc_media = "archive"
             else:
                 (out_dir / fname).write_bytes(payload)
+                arc_media = "other"
             tpl = f"{split}_large_{ext.lstrip('.') or 'noext'}"
         else:
             ext = (".zip", ".bin", "")[i % 3]
             fname = next_name(ext)
             payload = rng.randbytes(4096 + i * 512)
             if ext == ".zip":
+                arc_member = f"{prefix}_item_{i}.txt"
                 with zipfile.ZipFile(out_dir / fname, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                    zf.writestr(f"item_{i}.txt", payload)
+                    zf.writestr(arc_member, payload)
+                arc_media = "archive"
             else:
                 (out_dir / fname).write_bytes(payload)
+                arc_media = "other"
             tpl = f"{split}_small_{ext.lstrip('.') or 'noext'}"
-        register(fname, "archive_binary", tpl, "layout_archive_flat_blob", "scenario_binary_archive_v1", "bp_archive_blob_v1", "low_value_noise" if i == n_arc - 1 else "routine", expected_media="other")
+        register(
+            fname, "archive_binary", tpl, "layout_archive_flat_blob",
+            "scenario_binary_archive_v1", "bp_archive_blob_v1",
+            "low_value_noise" if i == n_arc - 1 else "routine",
+            expected_media=arc_media,
+            expected_kinds=["archive"] if arc_media == "archive" else [],
+            query_phrases=[arc_member] if arc_member else [],
+        )
 
     # 10. corrupt_edge
     corrupt_exts = (".jpg", ".pdf", ".mp4", ".docx", ".png")
@@ -1243,7 +1269,12 @@ def _generate_frozen_eval_split(
         if i % 2 == 0:
             msg.add_attachment(json.dumps({"ref": f"{phrase_tag}{i}"}).encode("utf-8"), maintype="application", subtype="json", filename=f"meta_{i}.json")
         (out_dir / fname).write_bytes(msg.as_bytes())
-        register(fname, "email", f"eval_eml_{'json_att' if i % 2 == 0 else 'alt'}", "eval_layout_eml_threaded_alt", "eval_scenario_threaded_reply_email", "eval_bp_eml_threaded_v2", USEFULNESS_TIERS[i % 3], expected_media="other")
+        register(
+            fname, "email", f"eval_eml_{'json_att' if i % 2 == 0 else 'alt'}",
+            "eval_layout_eml_threaded_alt", "eval_scenario_threaded_reply_email", "eval_bp_eml_threaded_v2",
+            USEFULNESS_TIERS[i % 3], expected_media="email", expected_kinds=["email"],
+            query_phrases=[f"{phrase_tag}THR{i + 601}"],
+        )
 
     # 7. audio (8 files: stereo 22.05 kHz WAV / dual-tone harmonic M4A, 820..995 Hz)
     for i in range(SPLIT_COUNTS["audio"][idx_split]):
@@ -1278,25 +1309,43 @@ def _generate_frozen_eval_split(
                 ("Summary", [["k", "v"], [f"{phrase_tag}{i}", str(i)]]),
                 ("Details", [["item", "qty"], [f"SKU-{i}", str(i + 1)]]),
             ])
-        register(fname, "structured_web", f"eval_struct_{ext.lstrip('.')}", "eval_layout_struct_nested_v2", "eval_scenario_nested_structured_v2", "eval_bp_struct_nested_v2", USEFULNESS_TIERS[i % 3], expected_media="other")
+        struct_kind = "spreadsheet" if ext in (".csv", ".xlsx") else ("webpage" if ext == ".html" else "structured")
+        register(
+            fname, "structured_web", f"eval_struct_{ext.lstrip('.')}",
+            "eval_layout_struct_nested_v2", "eval_scenario_nested_structured_v2", "eval_bp_struct_nested_v2",
+            USEFULNESS_TIERS[i % 3], expected_media="document", expected_kinds=[struct_kind],
+            query_phrases=[f"{phrase_tag}{i}"],
+        )
 
     # 9. archive_binary (4 files: 3 >1 MiB + 1 2-byte stub)
     for i in range(SPLIT_COUNTS["archive_binary"][idx_split]):
+        arc_member = None
         if i == 3:
             fname = next_name(".bin")
             (out_dir / fname).write_bytes(b"\x00\x01")
             tpl = "eval_two_byte_stub"
+            arc_media = "other"
         else:
             ext = (".bin", ".zip", "")[i]
             fname = next_name(ext)
             payload = rng.randbytes(1_700_000 + i * 210_000)
             if ext == ".zip":
+                arc_member = f"e_arc_{i}.raw"
                 with zipfile.ZipFile(out_dir / fname, "w", compression=zipfile.ZIP_STORED) as zf:
-                    zf.writestr("nested/dir/payload.raw", payload)
+                    zf.writestr(f"nested/dir/{arc_member}", payload)
+                arc_media = "archive"
             else:
                 (out_dir / fname).write_bytes(payload)
+                arc_media = "other"
             tpl = f"eval_large_{ext.lstrip('.') or 'noext'}"
-        register(fname, "archive_binary", tpl, "eval_layout_archive_nested_dir", "eval_scenario_nested_binary_eval", "eval_bp_archive_nested_v2", "low_value_noise" if i == 3 else "routine", expected_media="other")
+        register(
+            fname, "archive_binary", tpl, "eval_layout_archive_nested_dir",
+            "eval_scenario_nested_binary_eval", "eval_bp_archive_nested_v2",
+            "low_value_noise" if i == 3 else "routine",
+            expected_media=arc_media,
+            expected_kinds=["archive"] if arc_media == "archive" else [],
+            query_phrases=[arc_member] if arc_member else [],
+        )
 
     # 10. corrupt_edge (4 files: realistic truncated container headers, zero SIFT_CORRUPT_ marker)
     corrupt_specs = (

@@ -269,7 +269,9 @@
             "enum": [
               "photo",
               "video",
-              "document"
+              "document",
+              "email",
+              "archive"
             ]
           },
           "source": {
@@ -556,7 +558,9 @@
             "enum": [
               "photo",
               "video",
-              "document"
+              "document",
+              "email",
+              "archive"
             ]
           },
           "kinds": {
@@ -567,6 +571,11 @@
                 "receipt",
                 "invoice",
                 "legal",
+                "email",
+                "spreadsheet",
+                "structured",
+                "webpage",
+                "archive",
                 "unknown"
               ]
             }

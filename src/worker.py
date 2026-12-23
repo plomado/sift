@@ -431,6 +431,407 @@ def meta(im):
     return captured, gps
 
 
+def _strip_html(raw_html):
+    from html.parser import HTMLParser
+
+    class _TextExtractor(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self._skip = 0
+            self._in_title = False
+            self.title_parts = []
+            self.chunks = []
+
+        def handle_starttag(self, tag, attrs):
+            t = tag.lower()
+            if t in ("script", "style", "noscript"):
+                self._skip += 1
+            elif t == "title":
+                self._in_title = True
+
+        def handle_endtag(self, tag):
+            t = tag.lower()
+            if t in ("script", "style", "noscript") and self._skip > 0:
+                self._skip -= 1
+            elif t == "title":
+                self._in_title = False
+
+        def handle_data(self, data):
+            if self._skip > 0:
+                return
+            txt = " ".join(data.split())
+            if not txt:
+                return
+            if self._in_title:
+                self.title_parts.append(txt)
+            self.chunks.append(txt)
+
+    parser = _TextExtractor()
+    parser.feed(raw_html)
+    parser.close()
+    return " ".join(parser.title_parts), "\n".join(parser.chunks)
+
+
+def _xml_safe_parse(raw_bytes):
+    import xml.etree.ElementTree as ET
+
+    if re.search(rb"<!\s*(?:entity|doctype)\b", raw_bytes, re.I):
+        raise ValueError("xml_unsafe")
+    return ET.fromstring(raw_bytes)
+
+
+def _strip_ns(tag):
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+
+def _make_typed_segment(locator, text, kind, meta_field, meta_value, method="native_text"):
+    clipped = text[:450000]
+    kinds, ev = classify(clipped)
+    out_kinds = [k for k in kinds if k != "unknown"]
+    if kind not in out_kinds:
+        out_kinds.insert(0, kind)
+    ev.append(
+        dict(
+            method="rule",
+            version="extract-3",
+            field=meta_field,
+            value=meta_value,
+            excerpt=f"{meta_field}:{kind}",
+        )
+    )
+    return dict(
+        locator=locator,
+        text=clipped,
+        method=method,
+        kinds=out_kinds or [kind],
+        evidence=ev,
+        vector=None,
+    )
+
+
+def _extract_email_message(msg):
+    from email.utils import parsedate_to_datetime
+
+    captured = None
+    raw_date = msg.get("Date")
+    if raw_date:
+        try:
+            captured = parsedate_to_datetime(raw_date).isoformat()
+        except (TypeError, ValueError, IndexError, OverflowError):
+            captured = None
+
+    headers = []
+    for h in ("From", "To", "Cc", "Subject", "Date", "Message-ID", "In-Reply-To", "References"):
+        val = msg.get(h)
+        if val:
+            headers.append(f"{h}: {val}")
+    threaded = bool(msg.get("In-Reply-To") or msg.get("References"))
+
+    plain_parts = []
+    html_parts = []
+    attachments = []
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        disp = (part.get_content_disposition() or "").lower()
+        fname = part.get_filename()
+        ctype = (part.get_content_type() or "").lower()
+        if disp == "attachment" or fname:
+            payload = part.get_payload(decode=True) or b""
+            attachments.append((str(fname or "unnamed"), ctype, len(payload)))
+            continue
+        try:
+            body_text = part.get_content()
+        except Exception:  # noqa: BLE001 - fall back to decoded bytes
+            raw = part.get_payload(decode=True) or b""
+            body_text = raw.decode(part.get_content_charset() or "utf-8", errors="replace")
+        if not isinstance(body_text, str):
+            body_text = str(body_text)
+        if ctype == "text/plain":
+            plain_parts.append(body_text)
+        elif ctype == "text/html":
+            html_parts.append(_strip_html(body_text)[1])
+
+    body = "\n".join(plain_parts).strip() or "\n".join(html_parts).strip()
+    lines = list(headers)
+    if body:
+        lines.append("")
+        lines.append(body)
+    if attachments:
+        lines.append("")
+        for fname, ctype, sz in attachments:
+            lines.append(f"Attachment: {fname} ({ctype}, {sz} bytes)")
+    meta_val = {
+        "has_attachments": bool(attachments),
+        "attachment_count": len(attachments),
+        "threaded": threaded,
+    }
+    return captured, "\n".join(lines), meta_val
+
+
+def _extract_email(path, native_text):
+    from email import policy
+    from email.parser import BytesParser
+
+    if not native_text:
+        return None, [segment(dict(type="document"), "", "metadata")]
+    ext = path.suffix.lower()
+    if ext == ".mbox":
+        import mailbox
+
+        if path.stat().st_size > 32_000_000:
+            raise ValueError("text_limit")
+        mb = mailbox.mbox(str(path), create=False)
+        parts = []
+        captured = None
+        total_chars = 0
+        try:
+            for idx, msg in enumerate(mb):
+                if idx >= 500:
+                    break
+                parsed = BytesParser(policy=policy.default).parsebytes(bytes(msg))
+                cap, txt, emeta = _extract_email_message(parsed)
+                if captured is None and cap:
+                    captured = cap
+                if total_chars + len(txt) > 480000:
+                    break
+                total_chars += len(txt)
+                parts.append(
+                    _make_typed_segment(
+                        dict(type="document"), txt, "email", "email_meta", emeta
+                    )
+                )
+        finally:
+            mb.close()
+        return captured, parts or [segment(dict(type="document"), "", "metadata")]
+
+    if path.stat().st_size > 16_000_000:
+        raise ValueError("text_limit")
+    msg = BytesParser(policy=policy.default).parsebytes(path.read_bytes())
+    captured, txt, emeta = _extract_email_message(msg)
+    return captured, [
+        _make_typed_segment(dict(type="document"), txt, "email", "email_meta", emeta)
+    ]
+
+
+def _extract_structured(path):
+    import csv
+
+    ext = path.suffix.lower()
+    if ext == ".xlsx":
+        with ZipFile(path) as zf:
+            infos = zf.infolist()
+            if len(infos) > 500 or sum(x.file_size for x in infos) > 64_000_000:
+                raise ValueError("zip_limit")
+            names = set(zf.namelist())
+            sheet_titles = []
+            if "xl/workbook.xml" in names:
+                wb_root = _xml_safe_parse(zf.read("xl/workbook.xml"))
+                for elem in wb_root.iter():
+                    if _strip_ns(elem.tag) == "sheet":
+                        sheet_titles.append(elem.attrib.get("name", "Sheet"))
+            shared = []
+            if "xl/sharedStrings.xml" in names:
+                ss_root = _xml_safe_parse(zf.read("xl/sharedStrings.xml"))
+                for si in ss_root.iter():
+                    if _strip_ns(si.tag) == "si":
+                        shared.append(
+                            "".join(t.text or "" for t in si.iter() if _strip_ns(t.tag) == "t")
+                        )
+            ws_names = sorted(
+                n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
+            )
+            out_lines = []
+            for idx, ws in enumerate(ws_names):
+                title = sheet_titles[idx] if idx < len(sheet_titles) else ws
+                out_lines.append(f"Sheet: {title}")
+                ws_root = _xml_safe_parse(zf.read(ws))
+                for row in ws_root.iter():
+                    if _strip_ns(row.tag) != "row":
+                        continue
+                    cells = []
+                    for c in row:
+                        if _strip_ns(c.tag) != "c":
+                            continue
+                        ctype = c.attrib.get("t", "")
+                        if ctype == "inlineStr":
+                            val = "".join(
+                                t.text or "" for t in c.iter() if _strip_ns(t.tag) == "t"
+                            )
+                        else:
+                            v_el = next((ch for ch in c if _strip_ns(ch.tag) == "v"), None)
+                            val = v_el.text or "" if v_el is not None else ""
+                            if ctype == "s" and val.isdigit():
+                                s_idx = int(val)
+                                if 0 <= s_idx < len(shared):
+                                    val = shared[s_idx]
+                        if val:
+                            cells.append(val)
+                    if cells:
+                        out_lines.append(" | ".join(cells))
+            return _make_typed_segment(
+                dict(type="document"),
+                "\n".join(out_lines),
+                "spreadsheet",
+                "structured_meta",
+                {"format": "xlsx", "sheets": len(ws_names)},
+            )
+
+    if path.stat().st_size > 10_000_000:
+        raise ValueError("text_limit")
+    raw_bytes = path.read_bytes()
+    if ext == ".xml":
+        root = _xml_safe_parse(raw_bytes)
+        lines = []
+        for elem in root.iter():
+            tag = _strip_ns(elem.tag)
+            attrs = " ".join(f"{k}={v}" for k, v in elem.attrib.items())
+            txt = (elem.text or "").strip()
+            if attrs or txt:
+                lines.append(f"{tag} {attrs} {txt}".strip())
+        return _make_typed_segment(
+            dict(type="document"),
+            "\n".join(lines),
+            "structured",
+            "structured_meta",
+            {"format": "xml"},
+        )
+
+    text_data = raw_bytes.decode("utf-8", errors="replace")
+    if ext == ".csv":
+        sample = text_data[:4096]
+        counts = {d: sample.count(d) for d in (",", ";", "\t", "|")}
+        delim = max(counts, key=counts.get) if any(counts.values()) else ","
+        reader = csv.reader(io.StringIO(text_data), delimiter=delim)
+        lines = []
+        cols = 0
+        row_count = 0
+        for row in reader:
+            row_count += 1
+            cols = max(cols, len(row))
+            if sum(len(x) for x in lines) < 440000:
+                lines.append(" | ".join(row))
+        return _make_typed_segment(
+            dict(type="document"),
+            "\n".join(lines),
+            "spreadsheet",
+            "structured_meta",
+            {"format": "csv", "columns": cols, "rows": row_count},
+        )
+    if ext == ".json":
+        obj = json.loads(text_data)
+        lines = []
+        top_keys = sorted(str(k) for k in obj.keys())[:50] if isinstance(obj, dict) else []
+        stack = [(obj, "", 0)]
+        total_len = 0
+        while stack and total_len < 440000:
+            cur, prefix, depth = stack.pop()
+            if depth > 16:
+                continue
+            if isinstance(cur, dict):
+                for k, v in reversed(list(cur.items())):
+                    kp = f"{prefix}.{k}" if prefix else str(k)
+                    stack.append((v, kp, depth + 1))
+            elif isinstance(cur, list):
+                for i, v in reversed(list(enumerate(cur))):
+                    stack.append((v, f"{prefix}[{i}]", depth + 1))
+            elif cur is not None:
+                ln = f"{prefix}: {cur}" if prefix else str(cur)
+                lines.append(ln)
+                total_len += len(ln) + 1
+        return _make_typed_segment(
+            dict(type="document"),
+            "\n".join(lines),
+            "structured",
+            "structured_meta",
+            {"format": "json", "top_keys": len(top_keys)},
+        )
+    # .html / .htm
+    title, visible = _strip_html(text_data)
+    combined = f"{title}\n{visible}".strip() if title else visible
+    return _make_typed_segment(
+        dict(type="document"),
+        combined,
+        "webpage",
+        "structured_meta",
+        {"format": "html"},
+    )
+
+
+def _is_unsafe_archive_path(name):
+    if name.startswith("/") or name.startswith("\\"):
+        return True
+    parts = re.split(r"[/\\]", name)
+    return ".." in parts
+
+
+def _extract_archive(path, native_text):
+    if not native_text:
+        return [segment(dict(type="document"), "", "metadata")]
+    ext = path.suffix.lower()
+    lines = []
+    member_count = 0
+    total_bytes = 0
+    nested_dirs = 0
+    unsafe_paths = 0
+    symlink_members = 0
+
+    if ext == ".zip":
+        with ZipFile(path) as zf:
+            infos = zf.infolist()
+            if len(infos) > 10000:
+                raise ValueError("archive_limit")
+            for info in infos:
+                member_count += 1
+                total_bytes += max(0, int(info.file_size))
+                name = info.filename
+                if "/" in name.rstrip("/"):
+                    nested_dirs += 1
+                if _is_unsafe_archive_path(name):
+                    unsafe_paths += 1
+                if len(lines) < 5000:
+                    lines.append(f"{name} ({info.file_size} bytes)")
+        fmt = "zip"
+    else:
+        import tarfile
+
+        with tarfile.open(str(path), mode="r:*") as tf:
+            for member in tf.getmembers():
+                member_count += 1
+                if member_count > 10000:
+                    raise ValueError("archive_limit")
+                total_bytes += max(0, int(member.size))
+                name = member.name
+                if "/" in name.rstrip("/"):
+                    nested_dirs += 1
+                if _is_unsafe_archive_path(name):
+                    unsafe_paths += 1
+                if member.issym() or member.islnk():
+                    symlink_members += 1
+                if len(lines) < 5000:
+                    lines.append(f"{name} ({member.size} bytes)")
+        fmt = "tar"
+
+    meta_val = {
+        "format": fmt,
+        "member_count": member_count,
+        "total_uncompressed_bytes": total_bytes,
+        "nested_dirs": nested_dirs,
+        "unsafe_path_count": unsafe_paths,
+        "symlink_members": symlink_members,
+        "zip_bomb_suspect": total_bytes > 2_000_000_000,
+    }
+    return [
+        _make_typed_segment(
+            dict(type="document"),
+            "\n".join(lines),
+            "archive",
+            "archive_meta",
+            meta_val,
+        )
+    ]
+
+
 def extract(path, media, ocr, embed, stride, native_text=True):
     parts = []
     captured = gps = None
@@ -451,6 +852,11 @@ def extract(path, media, ocr, embed, stride, native_text=True):
             captured, gps = meta(im)
             im.load()
             frame(ImageOps.exif_transpose(im), dict(type="image"))
+    elif media == "email":
+        captured, email_parts = _extract_email(path, native_text)
+        parts.extend(email_parts)
+    elif media == "archive":
+        parts.extend(_extract_archive(path, native_text))
     elif media == "video":
         import av
 
@@ -537,6 +943,8 @@ def extract(path, media, ocr, embed, stride, native_text=True):
             for row in table.rows
         )
         parts.append(segment(dict(type="document"), "\n".join(lines)))
+    elif path.suffix.lower() in (".csv", ".json", ".html", ".htm", ".xml", ".xlsx"):
+        parts.append(_extract_structured(path))
     else:
         if path.stat().st_size > 2_000_000:
             raise ValueError("text_limit")
@@ -749,7 +1157,15 @@ for line in sys.stdin:
         reason = (
             str(e)
             if str(e)
-            in ("text_limit", "page_limit", "sample_limit", "zip_limit", "ocr_failed")
+            in (
+                "text_limit",
+                "page_limit",
+                "sample_limit",
+                "zip_limit",
+                "archive_limit",
+                "xml_unsafe",
+                "ocr_failed",
+            )
             else type(e).__name__
         )
         result = {"error": reason}

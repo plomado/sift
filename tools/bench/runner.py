@@ -34,12 +34,9 @@ from . import (
 from .corpus import SPLITS, audit_leakage
 
 UNSUPPORTED_CAPABILITIES = {
-    "email_header_body_extraction": {"status": "unsupported", "score": None, "reason": "No offline .eml extractor; SHA+location only."},
-    "audio_transcription": {"status": "unsupported", "score": None, "reason": "No offline speech-to-text/transcript extractor."},
-    "spreadsheet_structured_extraction": {"status": "unsupported", "score": None, "reason": "No offline .csv/.json/.html/.xml/.xlsx schema extractor."},
-    "archive_inspection": {"status": "unsupported", "score": None, "reason": "No offline archive member inspection (.zip)."},
-    "object_detection": {"status": "unsupported", "score": None, "reason": "Planned attribute 'objects' is unsupported (exit 3)."},
-    "ai_summaries": {"status": "unsupported", "score": None, "reason": "Planned attributes 'summary_plain'/'summary_deep' are unsupported (exit 3)."},
+    "audio_transcription": {"status": "unsupported", "score": None, "reason": "No offline speech-to-text/transcript model installed (user-approval gated)."},
+    "object_detection": {"status": "unsupported", "score": None, "reason": "Planned attribute 'objects' is unsupported (exit 3; user-approval gated)."},
+    "ai_summaries": {"status": "unsupported", "score": None, "reason": "Planned attributes 'summary_plain'/'summary_deep' are unsupported (exit 3; user-approval gated)."},
 }
 
 SUBJECTIVE_DIMENSIONS = {
@@ -419,6 +416,9 @@ def _score_full_mode(
 
     # Query accuracy & latency via localhost HTTP server (zero content printed).
     text_hit = text_den = 0
+    email_hit = email_den = 0
+    struct_hit = struct_den = 0
+    arc_hit = arc_den = 0
     decoy_pass = decoy_den = 0
     ocr_hit = ocr_den = 0
     year_hit = year_den = 0
@@ -447,12 +447,26 @@ def _score_full_mode(
                 file_results[fid] = fr
                 continue
             for ph in r["query_phrases"]:
-                text_den += 1
                 hits, dt = call({"text": ph, "limit": 5})
                 q_lat_text.append(dt)
                 ok = fid in hit_fids(hits)
-                text_hit += int(ok)
-                fr["text_ok"] = fr.get("text_ok", True) and ok
+                cat = r["category"]
+                if cat == "email":
+                    email_den += 1
+                    email_hit += int(ok)
+                    fr["email_ok"] = fr.get("email_ok", True) and ok
+                elif cat == "structured_web":
+                    struct_den += 1
+                    struct_hit += int(ok)
+                    fr["structured_ok"] = fr.get("structured_ok", True) and ok
+                elif cat == "archive_binary":
+                    arc_den += 1
+                    arc_hit += int(ok)
+                    fr["archive_ok"] = fr.get("archive_ok", True) and ok
+                else:
+                    text_den += 1
+                    text_hit += int(ok)
+                    fr["text_ok"] = fr.get("text_ok", True) and ok
             for ph in r["decoy_phrases"]:
                 decoy_den += 1
                 hits, dt = call({"text": ph, "limit": 5})
@@ -516,6 +530,9 @@ def _score_full_mode(
         },
         "accuracy": {
             "text_phrase_recall": _ratio(text_hit, text_den),
+            "email_phrase_recall": _ratio(email_hit, email_den),
+            "structured_web_recall": _ratio(struct_hit, struct_den),
+            "archive_member_recall": _ratio(arc_hit, arc_den),
             "text_decoy_precision": _ratio(decoy_pass, decoy_den),
             "ocr_phrase_recall": _ratio(ocr_hit, ocr_den),
             "kinds": kind_metrics,

@@ -92,6 +92,9 @@ def main() -> None:
         td_path = Path(td)
         lock_file = td_path / "bench_test.lock"
         env = dict(os.environ, SIFT_BENCH_LOCK=str(lock_file))
+        sift_bin_override = os.environ.get("SIFT_BIN")
+        bin_args = ["--sift-bin", sift_bin_override] if sift_bin_override else []
+        bin_path = Path(sift_bin_override) if sift_bin_override else None
 
         # 1b. guard_work_dir rejects symlink paths.
         real_target = td_path / "real_target"
@@ -220,7 +223,7 @@ def main() -> None:
             raise AssertionError("run_benchmark failed to reject legacy holdout split")
 
         # 4. Run dev sha-only, validation staged-sha-only, and frozen_eval sha-only; verify zero content leak.
-        r_dev = _run_cli(["run", "--work-dir", str(work), "--split", "dev", "--mode", "sha-only", "--label", "t-dev"], env)
+        r_dev = _run_cli(["run", "--work-dir", str(work), "--split", "dev", "--mode", "sha-only", "--label", "t-dev", *bin_args], env)
         _assert_no_content_leak(json.dumps(r_dev), gts["dev"]["files"])
         assert r_dev["originals_unchanged"] is True
         assert r_dev["timing_coordination"]["lock_coordinated"] is True
@@ -233,18 +236,19 @@ def main() -> None:
         assert d_mode["coverage"]["media_classification_rate"]["rate"] == 1.0
         assert d_mode["coverage"]["size_desc_1m_top5_exact"] is True
         assert d_mode["coverage"]["repeat_unchanged_rate"]["rate"] == 1.0
+        assert set(r_dev["unsupported_capabilities"].keys()) == {"audio_transcription", "object_detection", "ai_summaries"}
         for v in r_dev["unsupported_capabilities"].values():
             assert v["status"] == "unsupported" and v["score"] is None
         assert r_dev["subjective_dimensions"]["usefulness_ranking"]["status"] == "unscored_subjective"
         assert r_dev["subjective_dimensions"]["usefulness_ranking"]["score"] is None
 
-        r_val = _run_cli(["run", "--work-dir", str(work), "--split", "validation", "--mode", "staged-sha-only", "--label", "t-val"], env)
+        r_val = _run_cli(["run", "--work-dir", str(work), "--split", "validation", "--mode", "staged-sha-only", "--label", "t-val", *bin_args], env)
         _assert_no_content_leak(json.dumps(r_val), gts["validation"]["files"])
         assert r_val["splits"]["validation"]["split_role"] == "validation_same_template"
         assert r_val["splits"]["validation"]["modes"]["staged-sha-only"]["sidecars_clean"] is True
         assert r_val["splits"]["validation"]["modes"]["staged-sha-only"]["in_db_logs_verified"] is True
 
-        r_ev = _run_cli(["run", "--work-dir", str(work), "--split", "frozen_eval", "--mode", "sha-only", "--label", "t-ev"], env)
+        r_ev = _run_cli(["run", "--work-dir", str(work), "--split", "frozen_eval", "--mode", "sha-only", "--label", "t-ev", *bin_args], env)
         _assert_no_content_leak(json.dumps(r_ev), gts["frozen_eval"]["files"])
         assert r_ev["splits"]["frozen_eval"]["split_role"] == "frozen_evaluation_disjoint_templates"
         assert r_ev["frozen_eval_lock_sha256"] == orig_lock_sha
@@ -255,13 +259,13 @@ def main() -> None:
         holder = _spawn_lock_holder(lock_file, hold_seconds=2.5)
         try:
             try:
-                run_benchmark(work, split="dev", mode="sha-only", lock_path=lock_file, wait_lock=False)
+                run_benchmark(work, split="dev", mode="sha-only", sift_bin=bin_path, lock_path=lock_file, wait_lock=False)
             except BenchmarkLockContentionError:
                 pass
             else:
                 raise AssertionError("Expected BenchmarkLockContentionError with wait_lock=False")
             busy_cli = subprocess.run(
-                [sys.executable, str(REPO / "tools" / "benchmark.py"), "run", "--work-dir", str(work), "--split", "dev", "--mode", "sha-only", "--no-wait-lock"],
+                [sys.executable, str(REPO / "tools" / "benchmark.py"), "run", "--work-dir", str(work), "--split", "dev", "--mode", "sha-only", "--no-wait-lock", *bin_args],
                 text=True, capture_output=True, env=env, check=False,
             )
             assert busy_cli.returncode != 0 and "BenchmarkLockContentionError" in busy_cli.stderr
@@ -271,7 +275,7 @@ def main() -> None:
 
         holder2 = _spawn_lock_holder(lock_file, hold_seconds=0.45)
         try:
-            r_wait = _run_cli(["run", "--work-dir", str(work), "--split", "dev", "--mode", "sha-only", "--lock-timeout", "5", "--label", "t-wait"], env)
+            r_wait = _run_cli(["run", "--work-dir", str(work), "--split", "dev", "--mode", "sha-only", "--lock-timeout", "5", "--label", "t-wait", *bin_args], env)
             assert r_wait["timing_coordination"]["lock_wait_ms"] >= 200.0, r_wait["timing_coordination"]
         finally:
             holder2.wait(timeout=5)
@@ -279,7 +283,7 @@ def main() -> None:
         holder3 = _spawn_lock_holder(lock_file, hold_seconds=1.5)
         try:
             try:
-                run_benchmark(work, split="dev", mode="sha-only", lock_path=lock_file, wait_lock=True, lock_timeout_s=0.15)
+                run_benchmark(work, split="dev", mode="sha-only", sift_bin=bin_path, lock_path=lock_file, wait_lock=True, lock_timeout_s=0.15)
             except BenchmarkLockContentionError:
                 pass
             else:
@@ -297,7 +301,7 @@ def main() -> None:
             pass
 
         # 6. Loop determinism + compare deltas + 0o600 artifact checks.
-        lp = _run_cli(["loop", "--work-dir", str(work), "--split", "validation", "--mode", "sha-only", "--iterations", "2", "--label", "t-loop"], env)
+        lp = _run_cli(["loop", "--work-dir", str(work), "--split", "validation", "--mode", "sha-only", "--iterations", "2", "--label", "t-loop", *bin_args], env)
         assert lp["accuracy_deterministic"] is True and lp["originals_unchanged_all"] is True
         assert lp["timing_coordination"]["lock_coordinated"] is True
         assert "load_avg_start" in lp["timing_coordination"] and "load_avg_end" in lp["timing_coordination"]

@@ -1,6 +1,6 @@
-# Sift Synthetic Benchmark Protocol (v2.0.0)
+# Sift Synthetic Benchmark Protocol (v2.1.0)
 
-This protocol defines the **3-way split architecture**, **independent ground-truth rules**, **freeze-lock guarantees**, **timing contention coordination**, and **evaluation limits** for the reusable local Sift benchmark harness (`HARNESS_VERSION = "2.0.0"`). It is finalized **before** any `frozen_eval` run is executed.
+This protocol defines the **3-way split architecture**, **independent ground-truth rules**, **freeze-lock guarantees**, **timing contention coordination**, and **evaluation limits** for the reusable local Sift benchmark harness (`HARNESS_VERSION = "2.1.0"`). It is finalized **before** any `v2.1.0` `frozen_eval` run is executed.
 
 ## 1. Three-way split architecture (350 distinct non-user files)
 
@@ -59,7 +59,11 @@ Labels and expected values are defined from **document semantics**, independent 
 - **`unclassified / decoy` (`expected_kinds = []`):** Manuals, inspection logs, technical research abstracts, meeting minutes, restaurant reviews, courtroom drama synopses, budget essays, and stub notes that may casually contain prices, totals, or legal words.
 - **`visual`:** The drawn scene class embedded in the image. Class-level `top1`/`top5` test whether a distinct prompt retrieves a member of that class; `photo_top5` checks whether each individual image lands within the top 5 hits for its class prompt.
 - **`corrupt_edge`:** Malformed/truncated container bytes expected to record a graceful per-file error without crashing the indexer or affecting valid files.
-- **Unsupported capabilities (`status: "unsupported"`, `score: null`):** `email_header_body_extraction`, `audio_transcription`, `spreadsheet_structured_extraction`, `archive_inspection`, `object_detection`, and `ai_summaries`. Never invented or proxied.
+- **Graduated offline extractors (`v2.1.0`, scored independently in `full` mode):**
+  - `email_phrase_recall`: `.eml`/`.mbox` header/body retrieval (`media: "email"`, `kind: "email"`).
+  - `structured_web_recall`: `.csv`/`.json`/`.html`/`.xml`/`.xlsx` extraction (`media: "document"`, kinds `spreadsheet`/`structured`/`webpage`).
+  - `archive_member_recall`: read-only `.zip`/`.tar`/`.tgz` member inventory (`media: "archive"`, `kind: "archive"`; never extracts to disk).
+- **Unsupported capabilities (`status: "unsupported"`, `score: null`, awaiting user-approved local models):** `audio_transcription`, `object_detection`, and `ai_summaries`. Never invented or proxied.
 - **Subjective dimensions (`status: "unscored_subjective"`, `score: null`):** `usefulness_ranking`. `counts_by_usefulness_tier` record stratification counts only.
 
 ## 4. Freeze lock and evaluation hygiene

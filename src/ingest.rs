@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 
 pub const IMPLEMENTED_ATTRS: &[&str] = &["metadata", "native_text", "ocr", "visual_embed"];
 pub const UNSUPPORTED_ATTRS: &[&str] = &["objects", "summary_plain", "summary_deep", "transcript"];
-pub const ATTR_SCOPES: &[&str] = &["photo", "video", "document", "pdf", "docx", "txt", "md"];
+pub const ATTR_SCOPES: &[&str] = &[
+    "photo", "video", "document", "email", "archive", "pdf", "docx", "txt", "md", "csv", "json",
+    "html", "xml", "xlsx", "eml", "mbox", "zip", "tar",
+];
 const MAX_ENUM_ERRORS: usize = 100;
 const WALK_RETRY_DELAYS_MS: [u64; 2] = [25, 50];
 
@@ -21,15 +24,31 @@ pub fn file_subtype(path: &Path, media: &str) -> &'static str {
     if media == "other" {
         return "other";
     }
-    match path
+    let ext = path
         .extension()
         .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
+        .map(|s| s.to_ascii_lowercase());
+    if media == "email" {
+        return match ext.as_deref() {
+            Some("mbox") => "mbox",
+            _ => "eml",
+        };
+    }
+    if media == "archive" {
+        return match ext.as_deref() {
+            Some("tar" | "tgz") => "tar",
+            _ => "zip",
+        };
+    }
+    match ext.as_deref() {
         Some("pdf") => "pdf",
         Some("docx") => "docx",
         Some("md") => "md",
+        Some("csv") => "csv",
+        Some("json") => "json",
+        Some("html" | "htm") => "html",
+        Some("xml") => "xml",
+        Some("xlsx") => "xlsx",
         _ => "txt",
     }
 }
@@ -40,7 +59,7 @@ pub fn is_applicable(attr: &str, media: &str, subtype: &str) -> bool {
     }
     match attr {
         "metadata" => true,
-        "native_text" => media == "document",
+        "native_text" => matches!(media, "document" | "email" | "archive"),
         "ocr" => matches!(subtype, "photo" | "video" | "pdf"),
         "visual_embed" => matches!(media, "photo" | "video"),
         _ => false,
@@ -824,7 +843,11 @@ fn media(p: &Path) -> Option<&'static str> {
     Some(match p.extension()?.to_str()?.to_lowercase().as_str() {
         "png" | "jpg" | "jpeg" | "heic" | "heif" | "webp" => "photo",
         "mp4" | "mov" => "video",
-        "pdf" | "docx" | "md" | "txt" => "document",
+        "pdf" | "docx" | "md" | "txt" | "csv" | "json" | "html" | "htm" | "xml" | "xlsx" => {
+            "document"
+        }
+        "eml" | "mbox" => "email",
+        "zip" | "tar" | "tgz" => "archive",
         _ => return None,
     })
 }
@@ -1087,10 +1110,10 @@ fn save(
         let (status, extractor): (&str, &str) = match attr.as_str() {
             "metadata" => ("populated", "metadata-1"),
             "native_text" => {
-                if media == "document" {
-                    ("populated", "extract-2")
+                if matches!(media, "document" | "email" | "archive") {
+                    ("populated", "extract-3")
                 } else {
-                    ("not_applicable", "extract-2")
+                    ("not_applicable", "extract-3")
                 }
             }
             "ocr" => ("populated", "tesseract-eng-1"),
@@ -2504,6 +2527,20 @@ mod tests {
         assert_eq!(na.len(), 4);
         assert!(!is_applicable("metadata", "other", "other"));
         assert_eq!(file_subtype(Path::new("archive.zip"), "other"), "other");
+        assert_eq!(file_subtype(Path::new("archive.zip"), "archive"), "zip");
+        assert_eq!(file_subtype(Path::new("bundle.tgz"), "archive"), "tar");
+        assert_eq!(file_subtype(Path::new("mail.eml"), "email"), "eml");
+        assert_eq!(file_subtype(Path::new("mail.mbox"), "email"), "mbox");
+        assert_eq!(file_subtype(Path::new("sheet.xlsx"), "document"), "xlsx");
+        assert_eq!(file_subtype(Path::new("data.csv"), "document"), "csv");
+        assert_eq!(media(Path::new("mail.eml")), Some("email"));
+        assert_eq!(media(Path::new("archive.zip")), Some("archive"));
+        assert_eq!(media(Path::new("backup.7z")), None);
+        assert!(is_applicable("native_text", "email", "eml"));
+        assert!(is_applicable("native_text", "archive", "zip"));
+        assert!(is_applicable("native_text", "document", "xlsx"));
+        assert!(!is_applicable("ocr", "email", "eml"));
+        assert!(!is_applicable("ocr", "archive", "zip"));
         assert_eq!(classify_file(Path::new("blob"), true), Some("other"));
         assert_eq!(classify_file(Path::new("blob"), false), None);
     }
@@ -2601,7 +2638,8 @@ mod tests {
         assert_eq!(wr.walk_errors, 0);
         assert_eq!(wr.retried_recoveries, 1);
         assert_eq!(wr.paths.len(), 2);
-        assert_eq!(wr.other_files, 2);
+        // big.bin is `other`; nested.zip is now a recognized `archive` media type.
+        assert_eq!(wr.other_files, 1);
     }
 
     #[test]

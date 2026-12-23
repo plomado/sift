@@ -228,6 +228,92 @@ def main() -> None:
         txt_dark = recognize(dark)
         check("ocr_dark_slate_token", "REF98765" in txt_dark, f"ocr_len={len(txt_dark)}")
 
+        # Email (.eml multipart HTML + attachment + threading) and .mbox + metadata-only mode.
+        eml_path = td_path / "thread.eml"
+        eml_path.write_text(
+            "From: sender@example.invalid\n"
+            "To: team@example.invalid\n"
+            "Subject: Re: Generic notice EMLKEY9\n"
+            "Date: Tue, 22 Dec 2026 12:00:00 +0000\n"
+            "In-Reply-To: <orig@example.invalid>\n"
+            "MIME-Version: 1.0\n"
+            "Content-Type: multipart/mixed; boundary=\"B1\"\n\n"
+            "--B1\nContent-Type: text/html\n\n"
+            "<html><script>SECRET_JS()</script><body><p>Hello HTMLBODY9</p></body></html>\n"
+            "--B1\nContent-Type: text/csv; name=\"notes.csv\"\n"
+            "Content-Disposition: attachment; filename=\"notes.csv\"\n\n"
+            "a,b\n1,2\n--B1--\n",
+            encoding="utf-8",
+        )
+        em_res = extract(eml_path, "email", ocr=False, embed=False, stride=5000, native_text=True)
+        check("eml_captured", em_res["captured"] is not None, f"cap={em_res['captured']}")
+        check("eml_kind_and_text", "email" in em_res["parts"][0]["kinds"] and "EMLKEY9" in em_res["parts"][0]["text"] and "HTMLBODY9" in em_res["parts"][0]["text"] and "SECRET_JS" not in em_res["parts"][0]["text"], f"em={em_res['parts'][0]['kinds']}")
+        em_meta = [e["value"] for e in em_res["parts"][0]["evidence"] if e["field"] == "email_meta"]
+        check("eml_meta_threaded_att", em_meta == [{"has_attachments": True, "attachment_count": 1, "threaded": True}], f"meta={em_meta}")
+        em_mo = extract(eml_path, "email", ocr=False, embed=False, stride=5000, native_text=False)
+        check("eml_metadata_only", em_mo["parts"][0]["method"] == "metadata" and em_mo["parts"][0]["text"] == "", f"mo={em_mo}")
+
+        # Structured web & spreadsheets: csv (semicolon), nested json, html (strip script), xml (ns + XXE refusal), xlsx (2 sheets).
+        csv_p = td_path / "semi.csv"
+        csv_p.write_text("k;v\nCSVTOK7;42\n", encoding="utf-8")
+        csv_r = extract(csv_p, "document", ocr=False, embed=False, stride=5000, native_text=True)
+        check("csv_semi", "spreadsheet" in csv_r["parts"][0]["kinds"] and "CSVTOK7" in csv_r["parts"][0]["text"])
+
+        json_p = td_path / "nested.json"
+        json_p.write_text('{"a":{"b":[{"id":"JSONTOK7"}]}}', encoding="utf-8")
+        json_r = extract(json_p, "document", ocr=False, embed=False, stride=5000, native_text=True)
+        check("json_nested", "structured" in json_r["parts"][0]["kinds"] and "JSONTOK7" in json_r["parts"][0]["text"])
+
+        html_p = td_path / "page.html"
+        html_p.write_text("<html><head><title>HTMTITLE7</title><style>HIDE_CSS{}</style></head><body><script>HIDE_JS()</script><p>VISBODY7</p></body></html>", encoding="utf-8")
+        html_r = extract(html_p, "document", ocr=False, embed=False, stride=5000, native_text=True)
+        htxt = html_r["parts"][0]["text"]
+        check("html_strip", "webpage" in html_r["parts"][0]["kinds"] and "HTMTITLE7" in htxt and "VISBODY7" in htxt and "HIDE_JS" not in htxt and "HIDE_CSS" not in htxt)
+
+        xml_p = td_path / "ns.xml"
+        xml_p.write_text('<?xml version="1.0"?><ns:root xmlns:ns="urn:test"><ns:item id="XMLTOK7">ok</ns:item></ns:root>', encoding="utf-8")
+        xml_r = extract(xml_p, "document", ocr=False, embed=False, stride=5000, native_text=True)
+        check("xml_ns", "structured" in xml_r["parts"][0]["kinds"] and "XMLTOK7" in xml_r["parts"][0]["text"])
+
+        xxe_p = td_path / "xxe.xml"
+        xxe_p.write_text('<!DOCTYPE x [<!ENTITY foo "bar">]><x>&foo;</x>', encoding="utf-8")
+        try:
+            extract(xxe_p, "document", ocr=False, embed=False, stride=5000, native_text=True)
+            check("xml_xxe_rejected", False, "did not raise xml_unsafe")
+        except ValueError as exc:
+            check("xml_xxe_rejected", str(exc) == "xml_unsafe", f"exc={exc}")
+
+        import zipfile as _zf
+        xlsx_p = td_path / "two.xlsx"
+        with _zf.ZipFile(xlsx_p, "w") as zfh:
+            zfh.writestr("xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="S1" sheetId="1"/><sheet name="S2" sheetId="2"/></sheets></workbook>')
+            zfh.writestr("xl/sharedStrings.xml", '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>SHAREDTOK7</t></si></sst>')
+            zfh.writestr("xl/worksheets/sheet1.xml", '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>')
+            zfh.writestr("xl/worksheets/sheet2.xml", '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>INLINETOK7</t></is></c></row></sheetData></worksheet>')
+        xr = extract(xlsx_p, "document", ocr=False, embed=False, stride=5000, native_text=True)
+        check("xlsx_2sheet", "spreadsheet" in xr["parts"][0]["kinds"] and "SHAREDTOK7" in xr["parts"][0]["text"] and "INLINETOK7" in xr["parts"][0]["text"])
+
+        # Safe read-only archives (.zip with traversal entry + .tar; never extracted to disk).
+        zip_p = td_path / "safe.zip"
+        with _zf.ZipFile(zip_p, "w") as zfh:
+            zfh.writestr("nested/dir/ZIPMEM7.dat", b"payload")
+            zfh.writestr("../escape.txt", b"bad")
+        zr = extract(zip_p, "archive", ocr=False, embed=False, stride=5000, native_text=True)
+        zmeta = [e["value"] for e in zr["parts"][0]["evidence"] if e["field"] == "archive_meta"]
+        check("zip_readonly_inventory", "archive" in zr["parts"][0]["kinds"] and "ZIPMEM7.dat" in zr["parts"][0]["text"] and zmeta and zmeta[0]["unsafe_path_count"] == 1 and not (td_path.parent / "escape.txt").exists(), f"zmeta={zmeta}")
+        zmo = extract(zip_p, "archive", ocr=False, embed=False, stride=5000, native_text=False)
+        check("zip_metadata_only", zmo["parts"][0]["method"] == "metadata" and zmo["parts"][0]["text"] == "")
+
+        import io as _io, tarfile as _tf
+        tar_p = td_path / "safe.tar"
+        with _tf.open(tar_p, "w") as tfh:
+            data_b = b"hello"
+            ti = _tf.TarInfo("dir/TARMEM7.txt")
+            ti.size = len(data_b)
+            tfh.addfile(ti, _io.BytesIO(data_b))
+        tr = extract(tar_p, "archive", ocr=False, embed=False, stride=5000, native_text=True)
+        check("tar_readonly_inventory", "archive" in tr["parts"][0]["kinds"] and "TARMEM7.txt" in tr["parts"][0]["text"])
+
         # Loop ledger checks (0o600, non-content, outside Git).
         work = td_path / "ledger_work"
         rec = record_loop(

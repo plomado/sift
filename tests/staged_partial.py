@@ -681,13 +681,13 @@ def main():
         arb_src.mkdir()
         arb_home = base / "arb_home"
         arb_home.mkdir(mode=0o700)
-        (arb_src / "archive.zip").write_bytes(b"Z" * 1_400_000)
+        (arb_src / "archive.7z").write_bytes(b"Z" * 1_400_000)
         (arb_src / "design.psd").write_bytes(b"P" * 1_200_000)
         (arb_src / "blob.bin").write_bytes(b"B" * 1_100_000)
         (arb_src / "noextfile").write_bytes(b"B" * 1_100_000)  # duplicate of blob.bin
         (arb_src / "empty.dat").write_bytes(b"")
         (arb_src / "note.txt").write_text("Small text file for mixed --all-files test.\n")
-        (arb_src / "link_to_zip.zip").symlink_to(arb_src / "archive.zip")
+        (arb_src / "link_to_7z.7z").symlink_to(arb_src / "archive.7z")
         os.mkfifo(arb_src / "named_pipe")
 
         r_arb_dry = run_sift(
@@ -699,7 +699,7 @@ def main():
         arb_dry = json.loads(r_arb_dry.stdout)
         assert arb_dry["include_all_files"] is True and arb_dry["enumeration_complete"] is True
         assert arb_dry["selection_scope"] == "complete_tree"
-        assert [p["path"] for p in arb_dry["selected_preview"]] == ["archive.zip", "design.psd", "blob.bin", "noextfile"], arb_dry["selected_preview"]
+        assert [p["path"] for p in arb_dry["selected_preview"]] == ["archive.7z", "design.psd", "blob.bin", "noextfile"], arb_dry["selected_preview"]
         assert all(p["media"] == "other" for p in arb_dry["selected_preview"])
 
         # Full SHA-only run (must NOT hang on FIFO or follow symlink).
@@ -870,6 +870,30 @@ def main():
             env=sha_env,
         )
         assert r_sd_ex.returncode == 2 and json.loads(r_sd_ex.stderr)["code"] == "INVALID_ARGS", r_sd_ex.stderr
+
+        # 20. Week 2 formats: scoped email, structured_web, and read-only archive extraction + --attributes none fast path.
+        import zipfile as _zf
+        w2_src = base / "w2_src"
+        w2_src.mkdir()
+        w2_home = base / "w2_home"
+        w2_home.mkdir(mode=0o700)
+        (w2_src / "msg.eml").write_text("From: a@example.invalid\nTo: b@example.invalid\nSubject: W2MAILTOK\n\nBody W2MAILTOK\n")
+        (w2_src / "data.csv").write_text("id;label\nW2CSVTOK;ok\n")
+        with _zf.ZipFile(w2_src / "pack.zip", "w") as zfh:
+            zfh.writestr("inner/W2ZIPTOK.dat", b"abc")
+        r_w2 = run_sift(
+            binary,
+            ["--home", str(w2_home), "index", "--source", "w2", "--root", str(w2_src), "--attributes", "email:native_text,archive:native_text,csv:native_text"],
+            env=env,
+        )
+        assert r_w2.returncode == 0, r_w2.stderr
+        for tok, med, knd in (("W2MAILTOK", "email", "email"), ("W2CSVTOK", "document", "spreadsheet"), ("W2ZIPTOK", "archive", "archive")):
+            sr = json.loads(run_sift(binary, ["--home", str(w2_home), "search", "--text", tok, "--media", med, "--kind", knd], env=env).stdout)
+            assert sr["hits"], f"missing {tok} ({med}/{knd}): {sr}"
+        w2_sha_home = base / "w2_sha_home"
+        w2_sha_home.mkdir(mode=0o700)
+        r_w2_sha = run_sift(binary, ["--home", str(w2_sha_home), "index", "--source", "w2", "--root", str(w2_src), "--attributes", "none"], env=sha_env)
+        assert r_w2_sha.returncode == 0, r_w2_sha.stderr
 
     print(f"Passed staged_partial.py (models={models_available})")
 

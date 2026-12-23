@@ -50,7 +50,7 @@ sift --home <SHARE_SUBDIR> --work-dir <LOCAL_0700> logs --live --level info --li
 - **SHA-only & arbitrary files:** `--attributes none` (exclusive; no Python worker; hashes arbitrary regular files as `media: "other"` via `O_NOFOLLOW | O_NONBLOCK`; never downgrades enriched SHAs). `--all-files` adds arbitrary regular files to mixed runs; media-only scans keep `"other"` rows.
 - **Exclusions & sizes:** Skips dotfiles, `.photoslibrary`, staged `--home`, symlinks, FIFOs/sockets/devices. `--min-size` uses `st_size` (`1M`/`1MiB`=1,048,576 `>=`; `1MB`=1,000,000).
 - **Resilient walk:** Retries transient `ENOENT`/`ESTALE`/`EINTR`/`EAGAIN` (2x); unreadable subtrees/files log `walk_error`/`file_failed`, set `enumeration_complete: false`, exit `4`, keep `coverage: "partial"`, and never prune.
-- **Attributes:** `metadata` (all media/docs), `native_text` (`pdf`/`docx`/`txt`/`md`), `ocr` (`photo`/`video`/`pdf`), `visual_embed` (`photo`/`video`); `<type>:<attr>` scopes supported.
+- **Attributes:** `metadata` (non-`other`), `native_text` (docs/email/archive: `pdf`/`docx`/`txt`/`md`/`csv`/`json`/`html`/`xml`/`xlsx`/`eml`/`mbox`/`zip`/`tar`), `ocr` (`photo`/`video`/`pdf`), `visual_embed` (`photo`/`video`); `<type>:<attr>` scopes supported. Archives are inspected read-only (never extracted).
 - **Logs:** One `runtime_logs` table inside `catalog.sqlite3` (no separate file; no content/EXIF/GPS/OCR/vectors). `--debug` adds skips/deferrals/probes.
 - **Unsupported (exit 3, `ATTRIBUTE_UNSUPPORTED`):** `objects`, `summary_plain`, `summary_deep`, `transcript`.
 

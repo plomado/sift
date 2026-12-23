@@ -171,14 +171,24 @@ fn validate(q: &Search) -> Result<()> {
     ensure!(
         matches!(
             q.kind.as_deref(),
-            None | Some("receipt" | "legal" | "invoice" | "unknown")
+            None | Some(
+                "receipt"
+                    | "legal"
+                    | "invoice"
+                    | "email"
+                    | "spreadsheet"
+                    | "structured"
+                    | "webpage"
+                    | "archive"
+                    | "unknown"
+            )
         ),
         "invalid kind"
     );
     ensure!(
         matches!(
             q.media.as_deref(),
-            None | Some("photo" | "video" | "document")
+            None | Some("photo" | "video" | "document" | "email" | "archive")
         ),
         "invalid media"
     );
@@ -839,7 +849,10 @@ pub fn similar(
 ) -> Result<Value> {
     ensure!((1..=100).contains(&limit), "invalid range");
     ensure!(
-        matches!(media, None | Some("photo" | "video" | "document")),
+        matches!(
+            media,
+            None | Some("photo" | "video" | "document" | "email" | "archive")
+        ),
         "invalid media"
     );
     let fields = match fields_spec {

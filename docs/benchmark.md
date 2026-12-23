@@ -1,4 +1,4 @@
-# Reusable 350-File Sift Benchmark Harness (v2.0.0)
+# Reusable 350-File Sift Benchmark Harness (v2.1.0)
 
 The benchmark harness ([tools/benchmark.py](../tools/benchmark.py) and `tools/bench/`) measures Sift locally against **350 distinct, non-user, offline-generated files** across ten common categories and three splits (`dev`, `validation`, and `frozen_eval`). It runs strictly offline using already-installed Python/system libraries and existing local Sift models — no Ollama, no cloud inference, no downloads, no uploads, and no access to `/Volumes/share` or personal files.
 
@@ -29,10 +29,10 @@ Files use opaque names (`d_001.<ext>`..`d_175.<ext>`, `v_001.<ext>`..`v_075.<ext
 | `native_pdf` | Multi-page `.pdf` (pure-stdlib multi-font writer) | 22 | 10 | 14 | 46 | Full (`document`) |
 | `office_text` | `.docx`, `.txt`, `.md` | 26 | 10 | 14 | 50 | Full (`document`) |
 | `video` | `.mp4`, `.mov` (12 s @ 2 fps) | 10 | 4 | 6 | 20 | Full (`video`, nonzero `at_ms`) |
-| `email` | `.eml` (RFC 5322 + MIME) | 18 | 8 | 10 | 36 | SHA-only `other` (extraction unsupported) |
+| `email` | `.eml` (RFC 5322 + MIME) | 18 | 8 | 10 | 36 | Full (`email`, header/body + MIME metadata) |
 | `audio` | `.wav`, `.m4a` | 14 | 6 | 8 | 28 | SHA-only `other` (transcription unsupported) |
-| `structured_web` | `.csv`, `.json`, `.html`, `.xml`, `.xlsx` | 18 | 8 | 10 | 36 | SHA-only `other` (extraction unsupported) |
-| `archive_binary` | `.zip`, `.bin`, extensionless, tiny/zero-byte | 10 | 4 | 4 | 18 | SHA-only `other` (`size-desc` >= 1 MiB) |
+| `structured_web` | `.csv`, `.json`, `.html`, `.xml`, `.xlsx` | 18 | 8 | 10 | 36 | Full (`document`, structured extraction) |
+| `archive_binary` | `.zip`, `.bin`, extensionless, tiny/zero-byte | 10 | 4 | 4 | 18 | `.zip` read-only `archive`; `.bin`/noext `other` |
 | `corrupt_edge` | Malformed `.jpg`, `.pdf`, `.mp4`, `.docx`, `.png` | 7 | 3 | 4 | 14 | Graceful failure check |
 | **Total** | | **175** | **75** | **100** | **350** | **350 distinct SHA-256 digests** |
 
@@ -49,9 +49,9 @@ Every scored ratio is reported as `{"numerator": int, "denominator": int, "rate"
 
 - **Coverage & integrity:** `sha_only_indexed_rate`, `media_classification_rate`, `size_desc_1m_top5_exact`, `full_extract_success_rate`, `corrupt_graceful_failure_rate`, `arbitrary_other_sha_rate`, `repeat_unchanged_rate`, `integrity_ok`, `sidecars_clean` (staged mode), `in_db_logs_verified` (staged mode).
 - **Failures:** `unexpected_failures` (`max(0, total_failed - corrupt_observed_failures)` so unflagged corrupt files never mask real failures), `expected_corrupt_failures`, `corrupt_observed_failures`, `non_corrupt_db_errors`, `total_failed`, `walk_errors`.
-- **Accuracy (`full` mode):** `text_phrase_recall`, `text_decoy_precision`, `ocr_phrase_recall`, per-kind `receipt`/`legal`/`invoice` (`tp`, `fp`, `fn`, `precision`, `recall`, `f1`), `receipt_total_exact_rate`, `receipt_total_candidate_recall`, `year_filter_recall`, `gps_near_recall`, `video_nonzero_ts_rate`, and `visual_retrieval` (class-level `top1`/`top5` per distinct prompt plus per-photo `photo_top5`, or `skipped_no_models` if local models are absent). Query-hit mapping reads `sources[0]["path"]` (exact while all 350 SHA-256 digests stay unique).
+- **Accuracy (`full` mode):** `text_phrase_recall`, `email_phrase_recall`, `structured_web_recall`, `archive_member_recall`, `text_decoy_precision`, `ocr_phrase_recall`, per-kind `receipt`/`legal`/`invoice` (`tp`, `fp`, `fn`, `precision`, `recall`, `f1`), `receipt_total_exact_rate`, `receipt_total_candidate_recall`, `year_filter_recall`, `gps_near_recall`, `video_nonzero_ts_rate`, and `visual_retrieval` (class-level `top1`/`top5` per distinct prompt plus per-photo `photo_top5`, or `skipped_no_models` if local models are absent). Query-hit mapping reads `sources[0]["path"]` (exact while all 350 SHA-256 digests stay unique).
 - **Comparisons & loops:** `compare` requires matching `harness_version`, `split`, `mode`, `models_available`, and `frozen_eval_lock_sha256`, and tracks numeric metrics, boolean invariants, and `status` fields. `loop` holds the timing lock across all iterations and checks all non-speed comparable fields plus `models_available` consistency for `accuracy_deterministic`.
-- **Explicitly unsupported (`status: "unsupported"`, `score: null`):** `email_header_body_extraction`, `audio_transcription`, `spreadsheet_structured_extraction`, `archive_inspection`, `object_detection`, `ai_summaries`.
+- **Explicitly unsupported (`status: "unsupported"`, `score: null`):** `audio_transcription`, `object_detection`, `ai_summaries` (model-gated; awaiting user approval for local model downloads).
 - **Explicitly subjective (`status: "unscored_subjective"`, `score: null`):** `usefulness_ranking`. `counts_by_usefulness_tier` report stratification coverage only and are never converted into a synthetic score.
 
 ## CLI workflows

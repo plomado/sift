@@ -29,8 +29,8 @@ INDEX (explicit folder or --file; safe to resume; partial scans never prune)
   sift --home <SHARE_DIR> --storage staged --work-dir <LOCAL_0700> index --source <ALIAS> --root <DIR> --allow-home-in-root --min-size 1M --sort size-desc --max-files 5 --attributes none
   SHA-only: --attributes none (exclusive; hashes arbitrary regular files as media="other"; skips Python worker completely; never downgrades enriched SHAs)
   --all-files hashes arbitrary regular files alongside extracted media/docs; media-only scans never prune "other" rows
-  Implemented (type-aware): metadata (all media/docs), native_text (docs), ocr (photo/video/pdf), visual_embed (photo/video)
-  Optional <type>:<attr> scopes: photo, video, document, pdf, docx, txt, md
+  Implemented (type-aware): metadata (all non-other), native_text (docs/email/archive), ocr (photo/video/pdf), visual_embed (photo/video)
+  Optional <type>:<attr> scopes: photo, video, document, email, archive, pdf, docx, txt, md, csv, json, html, xml, xlsx, eml, mbox, zip, tar
   Planned/unsupported (exit 3): objects, summary_plain, summary_deep, transcript
   Logs live in one runtime_logs table inside catalog.sqlite3 (no file contents/EXIF/GPS/OCR/vectors; --live reads local staged work_dir during writes)
   Exclusions: dotfiles/dotdirs, .photoslibrary, staged --home, symlinks, FIFOs/sockets/devices. Unreadable subtrees emit exit 4 + enumeration_complete:false and never prune unobserved entries.
@@ -113,16 +113,27 @@ pub fn capabilities() -> Value {
                 "pdf": ["metadata", "native_text", "ocr"],
                 "docx": ["metadata", "native_text"],
                 "txt": ["metadata", "native_text"],
-                "md": ["metadata", "native_text"]
+                "md": ["metadata", "native_text"],
+                "csv": ["metadata", "native_text"],
+                "json": ["metadata", "native_text"],
+                "html": ["metadata", "native_text"],
+                "xml": ["metadata", "native_text"],
+                "xlsx": ["metadata", "native_text"],
+                "eml": ["metadata", "native_text"],
+                "mbox": ["metadata", "native_text"],
+                "zip": ["metadata", "native_text"],
+                "tar": ["metadata", "native_text"]
             }
         },
         "storage_modes": ["local", "staged"],
         "media": {
             "photo": ["png", "jpg", "jpeg", "heic", "heif", "webp"],
             "video": ["mp4", "mov"],
-            "document": ["pdf", "docx", "md", "txt"]
+            "document": ["pdf", "docx", "md", "txt", "csv", "json", "html", "htm", "xml", "xlsx"],
+            "email": ["eml", "mbox"],
+            "archive": ["zip", "tar", "tgz"]
         },
-        "kinds": ["receipt", "legal", "invoice", "unknown"],
+        "kinds": ["receipt", "legal", "invoice", "email", "spreadsheet", "structured", "webpage", "archive", "unknown"],
         "commands": [
             "guide", "capabilities", "schema", "examples", "doctor",
             "index", "status", "stats", "logs", "duplicates",

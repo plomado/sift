@@ -40,14 +40,23 @@
     "none_mode": "none",
     "implemented": ["metadata", "native_text", "ocr", "visual_embed"],
     "unsupported": ["objects", "summary_plain", "summary_deep", "transcript"],
-    "scopes": ["photo", "video", "document", "pdf", "docx", "txt", "md"],
+    "scopes": ["photo", "video", "document", "email", "archive", "pdf", "docx", "txt", "md", "csv", "json", "html", "xml", "xlsx", "eml", "mbox", "zip", "tar"],
     "applicability": {
       "photo": ["metadata", "ocr", "visual_embed"],
       "video": ["metadata", "ocr", "visual_embed"],
       "pdf": ["metadata", "native_text", "ocr"],
       "docx": ["metadata", "native_text"],
       "txt": ["metadata", "native_text"],
-      "md": ["metadata", "native_text"]
+      "md": ["metadata", "native_text"],
+      "csv": ["metadata", "native_text"],
+      "json": ["metadata", "native_text"],
+      "html": ["metadata", "native_text"],
+      "xml": ["metadata", "native_text"],
+      "xlsx": ["metadata", "native_text"],
+      "eml": ["metadata", "native_text"],
+      "mbox": ["metadata", "native_text"],
+      "zip": ["metadata", "native_text"],
+      "tar": ["metadata", "native_text"]
     }
   },
   "commands": [
@@ -154,8 +163,8 @@
         "--text <PHRASE>",
         "--visual <PROMPT>",
         "--theme <PROMPT>",
-        "--kind <receipt|legal|invoice|unknown>",
-        "--media <photo|video|document>",
+        "--kind <receipt|legal|invoice|email|spreadsheet|structured|webpage|archive|unknown>",
+        "--media <photo|video|document|email|archive>",
         "--source <ALIAS>",
         "--year <1..9999>",
         "--from <YYYY-MM-DD>",
@@ -223,7 +232,7 @@
       "name": "similar",
       "needs_catalog": true,
       "summary": "Find visually similar hits using stored CLIP vectors (no worker startup)",
-      "args": ["<HIT_ID>", "--limit <1..100>", "--media <photo|video|document>", "--fields <CSV>"],
+      "args": ["<HIT_ID>", "--limit <1..100>", "--media <photo|video|document|email|archive>", "--fields <CSV>"],
       "output": "json"
     },
     {
