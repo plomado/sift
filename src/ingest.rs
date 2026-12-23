@@ -2762,10 +2762,11 @@ pub fn index(
                         }
                     }
                 }
-                // Isolate external plugin failures whenever core extraction, an existing asset,
-                // or another external plugin succeeded — never discard a valid searchable file.
-                let has_healthy_data =
-                    data.is_some() || existing_asset.is_some() || !external_outputs.is_empty();
+                // Isolate external plugin failures whenever core extraction, an already-populated
+                // plugin record, or another external plugin succeeded — never discard a valid searchable file.
+                let has_healthy_data = data.is_some()
+                    || !existing_populated.is_empty()
+                    || !external_outputs.is_empty();
                 if !external_failures.is_empty() && !has_healthy_data {
                     reason = Some(external_failures[0].1.clone());
                 }
@@ -2822,7 +2823,7 @@ pub fn index(
         } else {
             "sha-only".to_string()
         };
-        let is_enrichment_failure = existing_asset.is_some() && reason.is_some();
+        let is_enrichment_failure = !existing_populated.is_empty() && reason.is_some();
         let preserved_segs = if data.is_some() && existing_asset.is_some() {
             load_preserved_builtin_segments(&c, &hash)?
         } else {

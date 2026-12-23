@@ -59,6 +59,7 @@ sift --home <STATE> search --visual "Christmas tree" --fields id,media,date,scor
 sift --home <STATE> search --text "meridian december 19" --group-by-file --human
 sift --home <STATE> search --text "meridian december 19" --fields id,media,jump,match_reason,plugin,path
 sift --home <STATE> search --text "\"exact phrase\"" --plugin dept_tagger --fields id,media,path
+# Unquoted --text expands dates (oct 8 <-> 10/08, 05/03/2025 <-> May 3 2025), plurals, lowes->Lowe's, numbers.
 sift --home <STATE> search --text "lease" --include-historical --fields id,media,path
 sift --home <STATE> asset <SHA256_OR_PREFIX> [--human]
 sift --home <STATE> inspect <HIT_OR_PREFIX> [--human]

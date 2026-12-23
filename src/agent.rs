@@ -45,7 +45,7 @@ SEARCH (compact output saves tokens)
   sift --home <STATE> search --text "lease" --group-by-file --human
   sift --home <STATE> search --text "lease" --include-historical --fields id,media,path
   Filters: --text --visual --theme --kind --media --source --plugin --year --from --until --near LAT,LON,KM --limit 1..100 --cursor --include-historical --group-by-file --human --contact-sheet <OUT_PNG>
-  Natural queries: unquoted cardinals (0..99, compounds), ordinals (1st..12th), month abbrevs, month+day numeric dates (10/08, 2025-10-08), comma-money, and bare non-year 4+ digit integers (2450, 12500) expand safely; quoted "..." stays literal.
+  Natural queries: unquoted cardinals (0..99, compounds), ordinals (1st..12th), month abbrevs, bidirectional dates (october 8 <-> 10/08, 05/03/2025 <-> May 3 2025), safe singular/plural & apostrophe stems (lowes -> lowe), comma-money, and bare non-year 4+ digit integers (2450, 12500) expand safely; quoted "..." stays literal.
 
 INSPECT BY HIT OR SHA & VISUAL REVIEW
   sift --home <STATE> asset <SHA256_OR_PREFIX> [--human]    Attributes + current/historical locations

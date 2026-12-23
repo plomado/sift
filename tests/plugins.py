@@ -825,6 +825,76 @@ def main() -> None:
         rc, q9_st2, _ = _run([sift_bin, "--home", str(q9_home), "status", "--human"], env=no_models_env)
         assert rc == 0 and "Failed plugins" not in q9_st2 and "coverage=complete" in q9_st2, q9_st2
 
+        # Q-T10: plugin-only repeat-failure preserves files.error + failed=1 + '(partial: has failures)',
+        # and everyday queries match reverse numeric dates, plurals, and apostrophe stems (quoted stays literal).
+        q10_src = root / "q10_src"
+        q10_home = root / "q10_home"
+        q10_pdir = root / "q10_plugins"
+        q10_po_src = root / "q10_po_src"
+        q10_po_home = root / "q10_po_home"
+        for d in (q10_src, q10_home, q10_pdir, q10_po_src, q10_po_home):
+            d.mkdir(mode=0o700)
+        (q10_src / "policy.txt").write_text(
+            "Oakridge Homeowner Policy Renewal\nEffective Date: May 3, 2025\nDeductible: $1,000\n",
+            encoding="utf-8",
+        )
+        (q10_src / "hardware.txt").write_text(
+            "Lowe's Home Improvement\nBreaker switch 20A\n06/11/2025\n",
+            encoding="utf-8",
+        )
+        (q10_src / "notice.txt").write_text(
+            "Austin Water Utility Notice\nDue by July 15, 2025\nTax renewal included\n",
+            encoding="utf-8",
+        )
+        rc, _, err = _run([sift_bin, "--home", str(q10_home), "index", "--source", "q10", "--root", str(q10_src)], env=no_models_env)
+        assert rc == 0, err
+        for qt, exp in (
+            ("05/03/2025", "policy.txt"),
+            ("5/3/2025", "policy.txt"),
+            ("2025-05-03", "policy.txt"),
+            ("07/15/2025", "notice.txt"),
+            ("2025-07-15", "notice.txt"),
+            ("insurance policies", []),  # 'insurance' not in policy.txt
+            ("homeowners policies", "policy.txt"),
+            ("deductibles", "policy.txt"),
+            ("breaker switches", "hardware.txt"),
+            ("tax renewals", "notice.txt"),
+            ("lowes", "hardware.txt"),
+            ('"05/03/2025"', []),
+            ('"breaker switches"', []),
+        ):
+            rc, qo, _ = _run([sift_bin, "--home", str(q10_home), "search", "--text", qt, "--fields", "id,path"], env=no_models_env)
+            got = [r[1] for r in json.loads(qo)["results"]]
+            expected = [exp] if isinstance(exp, str) else exp
+            assert rc == 0 and got == expected, (qt, got, expected)
+        # Repeat plugin-only failure: v1 fail -> v2 fail MUST keep files.error & failed=1; v3 success recovers.
+        (q10_po_src / "only.txt").write_text("Plugin-only failure test\n", encoding="utf-8")
+        po_p = q10_pdir / "tag_only.py"
+        for ver, fail in (("1.0.0", True), ("2.0.0", True), ("3.0.0", False)):
+            po_p.write_text(
+                "#!/usr/bin/env python3\nimport json, sys\n"
+                f"VER = {ver!r}\n"
+                "if len(sys.argv) > 1 and sys.argv[1] == '--manifest':\n"
+                "    print(json.dumps({'id':'tag_only','version':VER,'media':['document'],'enabled_by_default':False}))\n"
+                "    raise SystemExit(0)\n"
+                "sys.stdin.readline()\n"
+                + ("print(json.dumps({'error':'tagger_boom_' + VER}))\n" if fail else
+                   "print(json.dumps({'ok':{'plugin_id':'tag_only','plugin_version':VER,'records':[{'locator':{'type':'tag','name':'t'},'text':'tag_ok_'+VER,'kinds':['unknown']}]}}))\n"),
+                encoding="utf-8",
+            )
+            os.chmod(po_p, 0o700)
+            rc, q10_out, _ = _run([sift_bin, "--home", str(q10_po_home), "--plugin-dir", str(q10_pdir), "index", "--source", "po", "--root", str(q10_po_src), "--plugins", "tag_only", "--human"], env=no_models_env)
+            con = sqlite3.connect(q10_po_home / "catalog.sqlite3")
+            ferr = con.execute("SELECT error FROM files WHERE path='only.txt'").fetchone()[0]
+            con.close()
+            rc_st, q10_st, _ = _run([sift_bin, "--home", str(q10_po_home), "--plugin-dir", str(q10_pdir), "status", "--human"], env=no_models_env)
+            if fail:
+                assert rc == 4 and "1 failed" in q10_out and ferr == f"plugin_error:tagger_boom_{ver}", (ver, rc, q10_out, ferr)
+                assert rc_st == 0 and "(partial: has failures)" in q10_st and "Failed files (1):" in q10_st, (ver, q10_st)
+            else:
+                assert rc == 0 and "1 processed" in q10_out and ferr is None, (ver, rc, q10_out, ferr)
+                assert rc_st == 0 and "coverage=complete" in q10_st and "Failed" not in q10_st, (ver, q10_st)
+
         # 10. Originals untouched
         for name, old_sha in orig_hashes.items():
             assert _sha256(src / name) == old_sha, f"original modified: {name}"

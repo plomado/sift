@@ -1560,6 +1560,160 @@ fn comma_insert(int_part: &str) -> String {
     out.chars().rev().collect()
 }
 
+fn month_num_to_names(mm: u32) -> Option<&'static [&'static str]> {
+    match mm {
+        1 => Some(&["jan", "january"]),
+        2 => Some(&["feb", "february"]),
+        3 => Some(&["mar", "march"]),
+        4 => Some(&["apr", "april"]),
+        5 => Some(&["may"]),
+        6 => Some(&["jun", "june"]),
+        7 => Some(&["jul", "july"]),
+        8 => Some(&["aug", "august"]),
+        9 => Some(&["sep", "sept", "september"]),
+        10 => Some(&["oct", "october"]),
+        11 => Some(&["nov", "november"]),
+        12 => Some(&["dec", "december"]),
+        _ => None,
+    }
+}
+
+fn parse_numeric_date_full(tok: &str) -> Option<(i32, u32, u32)> {
+    let k = trim_edge_punct(tok).trim_end_matches('.');
+    let sep = if k.contains('/') {
+        '/'
+    } else if k.contains('-') {
+        '-'
+    } else {
+        return None;
+    };
+    let parts: Vec<&str> = k.split(sep).collect();
+    if parts.len() != 3
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let (y, m, d) = if parts[0].len() == 4 && parts[1].len() <= 2 && parts[2].len() <= 2 {
+        (
+            parts[0].parse::<i32>().ok()?,
+            parts[1].parse::<u32>().ok()?,
+            parts[2].parse::<u32>().ok()?,
+        )
+    } else if parts[2].len() == 4 && parts[0].len() <= 2 && parts[1].len() <= 2 {
+        (
+            parts[2].parse::<i32>().ok()?,
+            parts[0].parse::<u32>().ok()?,
+            parts[1].parse::<u32>().ok()?,
+        )
+    } else {
+        return None;
+    };
+    if !(1800..=2100).contains(&y) || NaiveDate::from_ymd_opt(y, m, d).is_none() {
+        return None;
+    }
+    Some((y, m, d))
+}
+
+const INVARIANT_S_WORDS: &[&str] = &[
+    "this",
+    "does",
+    "goes",
+    "plus",
+    "thus",
+    "less",
+    "loss",
+    "pass",
+    "miss",
+    "boss",
+    "mass",
+    "always",
+    "sometimes",
+    "perhaps",
+    "across",
+    "unless",
+    "hers",
+    "ours",
+    "yours",
+    "theirs",
+    "lens",
+    "news",
+    "series",
+    "species",
+    "christmas",
+    "texas",
+    "canvas",
+    "atlas",
+    "alias",
+    "versus",
+    "minus",
+    "bonus",
+    "focus",
+    "campus",
+    "status",
+    "virus",
+    "circus",
+    "basis",
+    "analysis",
+    "crisis",
+    "thesis",
+    "census",
+    "nexus",
+    "bias",
+    "chaos",
+];
+
+fn plural_singular_variant(tok: &str) -> Option<String> {
+    let clean = trim_edge_punct(tok).trim_end_matches('.');
+    if !clean.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let w = clean.to_ascii_lowercase();
+    if INVARIANT_S_WORDS.contains(&w.as_str()) {
+        return None;
+    }
+    let len = w.len();
+    if w.ends_with('s') {
+        if w.ends_with("ss")
+            || w.ends_with("us")
+            || w.ends_with("is")
+            || w.ends_with("as")
+            || w.ends_with("os")
+            || w.ends_with("ics")
+        {
+            return None;
+        }
+        if w.ends_with("ies") && len >= 5 {
+            return Some(format!("{}y", &w[..len - 3]));
+        }
+        if (w.ends_with("ches") || w.ends_with("shes") || w.ends_with("xes") || w.ends_with("zes"))
+            && len >= 5
+        {
+            return Some(w[..len - 2].to_string());
+        }
+        if len >= 4 {
+            return Some(w[..len - 1].to_string());
+        }
+        return None;
+    }
+    if w.ends_with('y') && len >= 4 {
+        let prev = w.as_bytes()[len - 2];
+        if !matches!(prev, b'a' | b'e' | b'i' | b'o' | b'u') {
+            return Some(format!("{}ies", &w[..len - 1]));
+        }
+    }
+    if (w.ends_with("ch") || w.ends_with("sh")) && len >= 4
+        || (w.ends_with('x') || w.ends_with('z')) && len >= 3
+    {
+        return Some(format!("{w}es"));
+    }
+    if len >= 4 {
+        return Some(format!("{w}s"));
+    }
+    None
+}
+
 fn month_name_to_num(w: &str) -> Option<(u32, &'static [&'static str])> {
     let k = w.trim_end_matches('.');
     match k {
@@ -1790,6 +1944,80 @@ fn expand_unquoted_token(tok: &str, next_tok: Option<&str>) -> (String, usize) {
             return (format!("({} OR {})", quote_fts(dig), quote_fts(word)), 1);
         }
     }
+    // Reverse numeric full date match: "05/03/2025", "5/3/2025", or "2025-05-03" also matches "May 3, 2025" and alternate numeric forms.
+    if let Some((y, mm, dd)) = parse_numeric_date_full(&low) {
+        let mm_pad = format!("{mm:02}");
+        let mm_plain = mm.to_string();
+        let dd_pad = format!("{dd:02}");
+        let dd_plain = dd.to_string();
+        let yyyy = y.to_string();
+        let mut alts: Vec<String> = Vec::new();
+        let mut push_uniq = |s: String| {
+            if !alts.contains(&s) {
+                alts.push(s);
+            }
+        };
+        push_uniq(format!(
+            "({} + {} + {})",
+            quote_fts(&mm_pad),
+            quote_fts(&dd_pad),
+            quote_fts(&yyyy)
+        ));
+        push_uniq(format!(
+            "({} + {} + {})",
+            quote_fts(&mm_plain),
+            quote_fts(&dd_plain),
+            quote_fts(&yyyy)
+        ));
+        push_uniq(format!(
+            "({} + {} + {})",
+            quote_fts(&mm_pad),
+            quote_fts(&dd_plain),
+            quote_fts(&yyyy)
+        ));
+        push_uniq(format!(
+            "({} + {} + {})",
+            quote_fts(&mm_plain),
+            quote_fts(&dd_pad),
+            quote_fts(&yyyy)
+        ));
+        push_uniq(format!(
+            "({} + {} + {})",
+            quote_fts(&yyyy),
+            quote_fts(&mm_pad),
+            quote_fts(&dd_pad)
+        ));
+        if let Some(grp) = month_num_to_names(mm) {
+            let month_expr = if grp.len() == 1 {
+                quote_fts(grp[0])
+            } else {
+                format!(
+                    "({})",
+                    grp.iter()
+                        .map(|m| quote_fts(m))
+                        .collect::<Vec<_>>()
+                        .join(" OR ")
+                )
+            };
+            let mut day_forms = vec![quote_fts(&dd_plain)];
+            if dd < 10 {
+                day_forms.push(quote_fts(&dd_pad));
+            }
+            if let Some((tw, ow)) = num_to_words(dd) {
+                if let Some(o) = ow {
+                    day_forms.push(format!("({} + {})", quote_fts(&tw), quote_fts(&o)));
+                } else {
+                    day_forms.push(quote_fts(&tw));
+                }
+            }
+            push_uniq(format!(
+                "({month_expr} AND ({}) AND {})",
+                day_forms.join(" OR "),
+                quote_fts(&yyyy)
+            ));
+        }
+        return (format!("({})", alts.join(" OR ")), 1);
+    }
     // Unambiguous month abbreviations <-> full month names.
     let month_key = low.trim_end_matches('.');
     for grp in MONTH_GROUPS {
@@ -1801,6 +2029,11 @@ fn expand_unquoted_token(tok: &str, next_tok: Option<&str>) -> (String, usize) {
                 .join(" OR ");
             return (format!("({alts})"), 1);
         }
+    }
+    // Safe singular/plural equivalence (and possessive/apostrophe stems like "lowes" -> "lowe" matching FTS5 "Lowe's").
+    if let Some(alt) = plural_singular_variant(tok) {
+        let base = trim_edge_punct(tok).trim_end_matches('.');
+        return (format!("({} OR {})", quote_fts(base), quote_fts(&alt)), 1);
     }
     (quote_fts(tok), 1)
 }
@@ -3609,7 +3842,7 @@ mod tests {
         assert_eq!(
             build_fts_query("meridian december 19"),
             (
-                "\"meridian\" AND (((\"dec\" OR \"december\") AND (\"19\" OR \"nineteen\")) OR (\"12\" + \"19\"))"
+                "(\"meridian\" OR \"meridians\") AND (((\"dec\" OR \"december\") AND (\"19\" OR \"nineteen\")) OR (\"12\" + \"19\"))"
                     .to_string(),
                 Some("meridian december 19".to_string())
             )
@@ -3626,37 +3859,78 @@ mod tests {
             ("\"oct 8\"".to_string(), None)
         );
         assert_eq!(
+            build_fts_query("05/03/2025"),
+            (
+                "((\"05\" + \"03\" + \"2025\") OR (\"5\" + \"3\" + \"2025\") OR (\"05\" + \"3\" + \"2025\") OR (\"5\" + \"03\" + \"2025\") OR (\"2025\" + \"05\" + \"03\") OR (\"may\" AND (\"3\" OR \"03\" OR \"three\") AND \"2025\"))".to_string(),
+                None
+            )
+        );
+        assert_eq!(
+            build_fts_query("\"05/03/2025\""),
+            ("\"05/03/2025\"".to_string(), None)
+        );
+        assert_eq!(
+            build_fts_query("02/31/2025"),
+            ("\"02/31/2025\"".to_string(), None)
+        );
+        assert_eq!(
+            build_fts_query("policies"),
+            ("(\"policies\" OR \"policy\")".to_string(), None)
+        );
+        assert_eq!(
+            build_fts_query("switches"),
+            ("(\"switches\" OR \"switch\")".to_string(), None)
+        );
+        assert_eq!(
+            build_fts_query("lowes"),
+            ("(\"lowes\" OR \"lowe\")".to_string(), None)
+        );
+        assert_eq!(
+            build_fts_query("tax"),
+            ("(\"tax\" OR \"taxes\")".to_string(), None)
+        );
+        assert_eq!(
+            build_fts_query("taxes"),
+            ("(\"taxes\" OR \"tax\")".to_string(), None)
+        );
+        assert_eq!(
+            build_fts_query("address"),
+            ("\"address\"".to_string(), None)
+        );
+        assert_eq!(build_fts_query("status"), ("\"status\"".to_string(), None));
+        assert_eq!(
             build_fts_query("circuit fourteen"),
             (
-                "\"circuit\" AND (\"fourteen\" OR \"14\")".to_string(),
+                "(\"circuit\" OR \"circuits\") AND (\"fourteen\" OR \"14\")".to_string(),
                 Some("circuit fourteen".to_string())
             )
         );
         assert_eq!(
             build_fts_query("30 days notice"),
             (
-                "(\"30\" OR \"thirty\") AND \"days\" AND \"notice\"".to_string(),
+                "(\"30\" OR \"thirty\") AND (\"days\" OR \"day\") AND (\"notice\" OR \"notices\")"
+                    .to_string(),
                 Some("30 days notice".to_string())
             )
         );
         assert_eq!(
             build_fts_query("twenty four inches"),
             (
-                "((\"twenty\" + \"four\") OR \"24\") AND \"inches\"".to_string(),
+                "((\"twenty\" + \"four\") OR \"24\") AND (\"inches\" OR \"inch\")".to_string(),
                 Some("twenty four inches".to_string())
             )
         );
         assert_eq!(
             build_fts_query("twenty-four inches"),
             (
-                "((\"twenty\" + \"four\") OR \"24\") AND \"inches\"".to_string(),
+                "((\"twenty\" + \"four\") OR \"24\") AND (\"inches\" OR \"inch\")".to_string(),
                 Some("twenty-four inches".to_string())
             )
         );
         assert_eq!(
             build_fts_query("third joist"),
             (
-                "(\"3rd\" OR \"third\") AND \"joist\"".to_string(),
+                "(\"3rd\" OR \"third\") AND (\"joist\" OR \"joists\")".to_string(),
                 Some("third joist".to_string())
             )
         );
