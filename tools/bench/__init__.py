@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-HARNESS_VERSION = "1.0.0"
+HARNESS_VERSION = "1.1.0"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PUBLIC100_MANIFEST = REPO_ROOT / "tools" / "public100.json"
 DEFAULT_RUNTIME = Path.home() / "Library" / "Application Support" / "Plomado" / "Sift" / "0.1-2"

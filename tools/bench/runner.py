@@ -280,6 +280,58 @@ def _score_sha_mode(
     return summary, file_results
 
 
+def _compute_unexpected_failures(total_failed: int, cor_ok: int) -> int:
+    """Count failures not explained by corrupt fixtures that actually failed."""
+    return max(0, total_failed - cor_ok)
+
+
+def _score_visual_prompts(
+    recs: list[dict[str, Any]],
+    call: Any,
+    hit_fids: Any,
+    file_results: dict[str, dict[str, Any]],
+) -> tuple[dict[str, Any], list[float]]:
+    """Score class-level top-1/top-5 per distinct visual prompt plus per-photo top-5 recall."""
+    prompt_members: dict[str, list[str]] = {}
+    for r in recs:
+        if r.get("expect_corrupt"):
+            continue
+        prompt = r.get("visual_prompt")
+        if prompt is not None:
+            prompt_members.setdefault(prompt, []).append(r["file_id"])
+
+    cls_top1 = cls_top5 = cls_den = 0
+    photo_top5 = photo_den = 0
+    latencies: list[float] = []
+    for prompt in sorted(prompt_members):
+        members = prompt_members[prompt]
+        member_set = set(members)
+        cls_den += 1
+        hits, dt = call({"visual": prompt, "media": "photo", "limit": 5})
+        latencies.append(dt)
+        ranked = hit_fids(hits)
+        hit1 = bool(ranked and ranked[0] in member_set)
+        hit5 = any(fid in member_set for fid in ranked[:5])
+        cls_top1 += int(hit1)
+        cls_top5 += int(hit5)
+        for fid in members:
+            photo_den += 1
+            rank = ranked.index(fid) + 1 if fid in ranked else 99
+            if rank <= 5:
+                photo_top5 += 1
+            fr = file_results.setdefault(fid, {})
+            fr["visual_class_hit_top1"] = hit1
+            fr["visual_class_hit_top5"] = hit5
+            fr["visual_photo_rank"] = rank
+
+    return {
+        "status": "scored",
+        "top1": _ratio(cls_top1, cls_den),
+        "top5": _ratio(cls_top5, cls_den),
+        "photo_top5": _ratio(photo_top5, photo_den),
+    }, latencies
+
+
 def _score_full_mode(
     binary: str,
     env: dict[str, str],
@@ -329,6 +381,9 @@ def _score_full_mode(
     ext_ok = sum(1 for r in extractable if (st := file_status.get(r["file_id"])) and st[0] == r["sha256"] and st[1] is None)
     cor_ok = sum(1 for r in corrupt_recs if (st := file_status.get(r["file_id"])) and st[1] is not None)
     oth_ok = sum(1 for r in other_recs if (st := file_status.get(r["file_id"])) and st[0] == r["sha256"] and st[1] is None and st[2] == "other")
+    non_corrupt_db_errors = sum(
+        1 for r in recs if not r["expect_corrupt"] and (st := file_status.get(r["file_id"])) and st[1] is not None
+    )
 
     # Kind classification metrics (receipt, legal, invoice) over non-corrupt extractable files.
     kind_metrics: dict[str, Any] = {}
@@ -358,11 +413,11 @@ def _score_full_mode(
     ocr_hit = ocr_den = 0
     year_hit = year_den = 0
     gps_hit = gps_den = 0
-    vis_top1 = vis_top5 = vis_den = 0
     q_lat_text: list[float] = []
     q_lat_visual: list[float] = []
     q_lat_meta: list[float] = []
     file_results: dict[str, dict[str, Any]] = {}
+    visual_block: dict[str, Any] = {"status": "skipped_no_models", "top1": None, "top5": None, "photo_top5": None}
 
     proc, call = _serve_query_session(binary, home, env)
     try:
@@ -417,30 +472,17 @@ def _score_full_mode(
                 ok = fid in hit_fids(hits)
                 gps_hit += int(ok)
                 fr["gps_ok"] = ok
-            if models_ok and r["visual_prompt"] is not None:
-                vis_den += 1
-                hits, dt = call({"visual": r["visual_prompt"], "media": "photo", "limit": 5})
-                q_lat_visual.append(dt)
-                ranked = hit_fids(hits)
-                rank = ranked.index(fid) + 1 if fid in ranked else 99
-                if rank == 1:
-                    vis_top1 += 1
-                if rank <= 5:
-                    vis_top5 += 1
-                fr["visual_rank"] = rank
             file_results[fid] = fr
+        if models_ok:
+            visual_block, q_lat_visual = _score_visual_prompts(recs, call, hit_fids, file_results)
     finally:
         proc.terminate()
         proc.wait(timeout=10)
 
     index_ms = float(res1.get("elapsed_ms", wall1))
     repeat_ms = float(res2.get("elapsed_ms", wall2))
-    unexpected_fail = max(0, int(res1.get("counts", {}).get("failed", 0)) - len(corrupt_recs))
-    visual_block = (
-        {"status": "scored", "top1": _ratio(vis_top1, vis_den), "top5": _ratio(vis_top5, vis_den)}
-        if models_ok
-        else {"status": "skipped_no_models", "top1": None, "top5": None}
-    )
+    total_failed = int(res1.get("counts", {}).get("failed", 0))
+    unexpected_fail = _compute_unexpected_failures(total_failed, cor_ok)
 
     summary = {
         "mode": "full",
@@ -455,8 +497,10 @@ def _score_full_mode(
             "repeat_unchanged_rate": _ratio(int(res2.get("counts", {}).get("unchanged", 0)), len(recs)),
         },
         "failures": {
-            "total_failed": int(res1.get("counts", {}).get("failed", 0)),
+            "total_failed": total_failed,
             "expected_corrupt_failures": len(corrupt_recs),
+            "corrupt_observed_failures": cor_ok,
+            "non_corrupt_db_errors": non_corrupt_db_errors,
             "unexpected_failures": unexpected_fail,
             "walk_errors": int(res1.get("counts", {}).get("walk_errors", 0)),
         },
@@ -467,8 +511,8 @@ def _score_full_mode(
             "kinds": kind_metrics,
             "receipt_total_exact_rate": _ratio(tot_exact, len(receipt_recs)),
             "receipt_total_candidate_recall": _ratio(tot_cand, len(receipt_recs)),
-            "year_filter_accuracy": _ratio(year_hit, year_den),
-            "gps_near_accuracy": _ratio(gps_hit, gps_den),
+            "year_filter_recall": _ratio(year_hit, year_den),
+            "gps_near_recall": _ratio(gps_hit, gps_den),
             "video_nonzero_ts_rate": _ratio(vid_ok, len(vid_recs)),
             "visual_retrieval": visual_block,
         },
@@ -546,8 +590,8 @@ def run_benchmark(
                 "originals_unchanged": orig_ok,
                 "modes": mode_out,
             }
-            det_name = "holdout_private.json" if sp == "holdout" else "detail_local.json"
-            det_path = run_dir / f"{sp}_{det_name}"
+            det_name = "holdout_private.json" if sp == "holdout" else "dev_detail_local.json"
+            det_path = run_dir / det_name
             write_private_json(det_path, {"run_id": run_id, "split": sp, "modes": mode_details})
             detail_paths[sp] = str(det_path)
 

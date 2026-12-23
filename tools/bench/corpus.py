@@ -408,7 +408,6 @@ def _generate_split(
         expected_media: str,
         expect_corrupt: bool = False,
         expected_kinds: list[str] | None = None,
-        disallowed_kinds: list[str] | None = None,
         expected_total: str | None = None,
         query_phrases: list[str] | None = None,
         decoy_phrases: list[str] | None = None,
@@ -435,7 +434,6 @@ def _generate_split(
                 "expected_media": expected_media,
                 "expect_corrupt": expect_corrupt,
                 "expected_kinds": expected_kinds or [],
-                "disallowed_kinds": disallowed_kinds or [],
                 "expected_total": expected_total,
                 "query_phrases": query_phrases or [],
                 "decoy_phrases": decoy_phrases or [],
@@ -545,7 +543,6 @@ def _generate_split(
                 "high_value",
                 expected_media="document" if ext == ".pdf" else "photo",
                 expected_kinds=["receipt"],
-                disallowed_kinds=["legal"],
                 expected_total=str(total),
                 expected_ocr_phrases=[rec_id],
             )
@@ -575,7 +572,6 @@ def _generate_split(
                 "high_value",
                 expected_media="document" if ext == ".pdf" else "photo",
                 expected_kinds=["invoice"],
-                disallowed_kinds=["legal"],
                 expected_ocr_phrases=[inv_id],
             )
 
@@ -598,7 +594,6 @@ def _generate_split(
                 "high_value",
                 expected_media="document",
                 expected_kinds=["legal"],
-                disallowed_kinds=["receipt"],
                 query_phrases=[tok],
             )
         elif i % 3 == 1:
@@ -614,7 +609,6 @@ def _generate_split(
                 f"{split}_pdf_report",
                 "routine",
                 expected_media="document",
-                disallowed_kinds=["receipt", "legal"],
                 query_phrases=[tok],
             )
         else:
@@ -627,7 +621,6 @@ def _generate_split(
                 f"{split}_pdf_decoy",
                 "low_value_noise",
                 expected_media="document",
-                disallowed_kinds=["legal", "receipt"],
                 decoy_phrases=[f"{phrase_tag}ABSENT{i}"],
                 query_phrases=[tok],
             )
@@ -642,19 +635,15 @@ def _generate_split(
         if tier == "near_empty":
             body = f"stub {tok}"
             expected_kinds = []
-            disallowed = ["receipt", "legal", "invoice"]
         elif tier == "low_value_noise":
             body = f"Daily note {tok}. Remember to check total rainfall and ask a lawyer friend about tennis rules."
             expected_kinds = []
-            disallowed = ["receipt", "legal"]
         elif i % 4 == 0:
             body = f"Invoice number {tok}\nBill to {vendors[i % len(vendors)]}\nAmount due USD {rng.randint(80, 950)}.00\n"
             expected_kinds = ["invoice"]
-            disallowed = ["legal"]
         else:
             body = f"Project memo {tok}\nSummary of quarterly milestones and vendor handoff checklist.\nAction owners verified."
             expected_kinds = []
-            disallowed = ["receipt", "legal"]
         if ext == ".docx":
             doc = Document()
             doc.add_paragraph(body)
@@ -674,7 +663,6 @@ def _generate_split(
             tier,
             expected_media="document",
             expected_kinds=expected_kinds,
-            disallowed_kinds=disallowed,
             query_phrases=[tok],
             decoy_phrases=[f"{phrase_tag}NODECOY{i}"] if i % 5 == 0 else [],
         )
@@ -802,24 +790,48 @@ def _size_desc_top5(records: list[dict[str, Any]], min_bytes: int = 1_048_576) -
 
 
 def audit_leakage(work_dir: Path) -> dict[str, Any]:
-    """Audit split counts, SHA uniqueness, public100 overlap, and dev/holdout feature separation."""
+    """Audit split counts, container/child symlinks, on-disk SHA-256 integrity, public100 overlap, and feature separation."""
     work = guard_work_dir(work_dir)
-    dev_gt = json.loads((work / "ground_truth_dev.json").read_text(encoding="utf-8"))
-    hld_gt = json.loads((work / "ground_truth_holdout.json").read_text(encoding="utf-8"))
+    corpus_root = work / "corpus"
+    dev_dir = corpus_root / "dev"
+    hld_dir = corpus_root / "holdout"
+    dev_gt_path = work / "ground_truth_dev.json"
+    hld_gt_path = work / "ground_truth_holdout.json"
+    container_syms = [
+        p.name for p in (corpus_root, dev_dir, hld_dir, dev_gt_path, hld_gt_path) if p.is_symlink()
+    ]
+    if container_syms:
+        return {
+            "passed": False,
+            "dev_count": 0,
+            "holdout_count": 0,
+            "unique_sha256_total": 0,
+            "overlaps": {},
+            "hash_mismatches": 0,
+            "symlinks_found": len(container_syms),
+        }
+
+    dev_gt = json.loads(dev_gt_path.read_text(encoding="utf-8"))
+    hld_gt = json.loads(hld_gt_path.read_text(encoding="utf-8"))
     dev_recs = dev_gt["files"]
     hld_recs = hld_gt["files"]
 
-    dev_dir = work / "corpus" / "dev"
-    hld_dir = work / "corpus" / "holdout"
     dev_disk = {p.name for p in dev_dir.iterdir() if p.is_file() and not p.is_symlink()}
     hld_disk = {p.name for p in hld_dir.iterdir() if p.is_file() and not p.is_symlink()}
     dev_syms = [p.name for p in dev_dir.iterdir() if p.is_symlink()]
     hld_syms = [p.name for p in hld_dir.iterdir() if p.is_symlink()]
 
+    hash_mismatches = 0
+    for cdir, recs in ((dev_dir, dev_recs), (hld_dir, hld_recs)):
+        for r in recs:
+            fp = cdir / r["file_id"]
+            if not fp.is_file() or fp.is_symlink() or sha256_file(fp) != r["sha256"]:
+                hash_mismatches += 1
+
     dev_shas = {r["sha256"] for r in dev_recs}
     hld_shas = {r["sha256"] for r in hld_recs}
     pub_manifest = json.loads(PUBLIC100_MANIFEST.read_text(encoding="utf-8"))
-    pub_shas = {r["sha256"] for r in pub_manifest if r.get("group") != "answer"}
+    pub_shas = {r["sha256"] for r in pub_manifest if r.get("sha256")}
 
     def field_set(recs: list[dict[str, Any]], key: str) -> set[str]:
         out: set[str] = set()
@@ -836,6 +848,7 @@ def audit_leakage(work_dir: Path) -> dict[str, Any]:
         "sha_public100": len((dev_shas | hld_shas) & pub_shas),
         "template_family": len(field_set(dev_recs, "template_family") & field_set(hld_recs, "template_family")),
         "query_phrases": len(field_set(dev_recs, "query_phrases") & field_set(hld_recs, "query_phrases")),
+        "decoy_phrases": len(field_set(dev_recs, "decoy_phrases") & field_set(hld_recs, "decoy_phrases")),
         "expected_ocr_phrases": len(field_set(dev_recs, "expected_ocr_phrases") & field_set(hld_recs, "expected_ocr_phrases")),
         "visual_prompt": len(field_set(dev_recs, "visual_prompt") & field_set(hld_recs, "visual_prompt")),
         "captured_year": len(field_set(dev_recs, "captured_year") & field_set(hld_recs, "captured_year")),
@@ -851,6 +864,7 @@ def audit_leakage(work_dir: Path) -> dict[str, Any]:
         and hld_disk == {r["file_id"] for r in hld_recs}
         and not dev_syms
         and not hld_syms
+        and hash_mismatches == 0
         and all(v == 0 for v in overlaps.values())
     )
     return {
@@ -859,6 +873,7 @@ def audit_leakage(work_dir: Path) -> dict[str, Any]:
         "holdout_count": len(hld_recs),
         "unique_sha256_total": len(dev_shas | hld_shas),
         "overlaps": overlaps,
+        "hash_mismatches": hash_mismatches,
         "symlinks_found": len(dev_syms) + len(hld_syms),
     }
 

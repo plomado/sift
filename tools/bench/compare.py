@@ -44,15 +44,20 @@ def _resolve_run_summary(work: Path, ref: str) -> dict[str, Any]:
     raise FileNotFoundError(f"Cannot resolve benchmark run reference: {ref}")
 
 
-def _flatten_numeric(obj: Any, prefix: str = "") -> dict[str, float]:
-    out: dict[str, float] = {}
+def _flatten_comparable(obj: Any, prefix: str = "") -> dict[str, float | bool | str]:
+    """Flatten numeric metrics, boolean invariants, and status fields for comparison and determinism checks."""
+    out: dict[str, float | bool | str] = {}
     if isinstance(obj, dict):
         for k, v in obj.items():
             key = f"{prefix}.{k}" if prefix else k
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
+            if isinstance(v, bool):
+                out[key] = v
+            elif isinstance(v, (int, float)):
                 out[key] = float(v)
+            elif isinstance(v, str) and k == "status":
+                out[key] = v
             elif isinstance(v, dict):
-                out.update(_flatten_numeric(v, key))
+                out.update(_flatten_comparable(v, key))
     return out
 
 
@@ -76,33 +81,62 @@ def compare_runs(work_dir: Path | str, baseline_ref: str, candidate_ref: str) ->
     work = guard_work_dir(work_dir)
     base = _resolve_run_summary(work, baseline_ref)
     cand = _resolve_run_summary(work, candidate_ref)
-    if base.get("split") != cand.get("split") or base.get("mode") != cand.get("mode"):
+    if (
+        base.get("split") != cand.get("split")
+        or base.get("mode") != cand.get("mode")
+        or base.get("harness_version") != cand.get("harness_version")
+        or base.get("models_available") != cand.get("models_available")
+    ):
         raise ValueError(
-            f"Incompatible runs: baseline=({base.get('split')},{base.get('mode')}) vs candidate=({cand.get('split')},{cand.get('mode')})"
+            "Incompatible runs: "
+            f"baseline=(v={base.get('harness_version')},split={base.get('split')},mode={base.get('mode')},models={base.get('models_available')}) "
+            f"vs candidate=(v={cand.get('harness_version')},split={cand.get('split')},mode={cand.get('mode')},models={cand.get('models_available')})"
         )
 
-    b_nums = _flatten_numeric(base.get("splits", {}))
-    c_nums = _flatten_numeric(cand.get("splits", {}))
+    b_vals = _flatten_comparable(base.get("splits", {}))
+    c_vals = _flatten_comparable(cand.get("splits", {}))
     deltas: dict[str, Any] = {}
     improved = 0
     regressed = 0
     unchanged = 0
-    for key in sorted(set(b_nums) & set(c_nums)):
+    changed = 0
+    for key in sorted(set(b_vals) & set(c_vals)):
         if key.endswith(".numerator") or key.endswith(".denominator") or key.endswith(".file_count"):
             continue
-        bv, cv = b_nums[key], c_nums[key]
-        diff = round(cv - bv, 6)
-        dir_ = _direction(key)
-        if abs(diff) < 1e-9:
-            status = "unchanged"
-            unchanged += 1
-        elif (dir_ == "higher_is_better" and diff > 0) or (dir_ == "lower_is_better" and diff < 0):
-            status = "improved"
-            improved += 1
+        bv, cv = b_vals[key], c_vals[key]
+        if isinstance(bv, bool) and isinstance(cv, bool):
+            dir_ = _direction(key)
+            if bv == cv:
+                status = "unchanged"
+                unchanged += 1
+            elif (dir_ == "higher_is_better" and cv) or (dir_ == "lower_is_better" and not cv):
+                status = "improved"
+                improved += 1
+            else:
+                status = "regressed"
+                regressed += 1
+            deltas[key] = {"baseline": bv, "candidate": cv, "delta": None, "status": status}
+        elif isinstance(bv, float) and isinstance(cv, float):
+            diff = round(cv - bv, 6)
+            dir_ = _direction(key)
+            if abs(diff) < 1e-9:
+                status = "unchanged"
+                unchanged += 1
+            elif (dir_ == "higher_is_better" and diff > 0) or (dir_ == "lower_is_better" and diff < 0):
+                status = "improved"
+                improved += 1
+            else:
+                status = "regressed"
+                regressed += 1
+            deltas[key] = {"baseline": bv, "candidate": cv, "delta": diff, "status": status}
         else:
-            status = "regressed"
-            regressed += 1
-        deltas[key] = {"baseline": bv, "candidate": cv, "delta": diff, "status": status}
+            if bv == cv:
+                status = "unchanged"
+                unchanged += 1
+            else:
+                status = "changed"
+                changed += 1
+            deltas[key] = {"baseline": bv, "candidate": cv, "delta": None, "status": status}
 
     out_path = ensure_private_dir(work / "comparisons") / f"cmp_{base['run_id']}_vs_{cand['run_id']}.json"
     report = {
@@ -111,7 +145,13 @@ def compare_runs(work_dir: Path | str, baseline_ref: str, candidate_ref: str) ->
         "candidate_run_id": cand["run_id"],
         "split": base["split"],
         "mode": base["mode"],
-        "summary_counts": {"improved": improved, "regressed": regressed, "unchanged": unchanged},
+        "models_available": base["models_available"],
+        "summary_counts": {
+            "improved": improved,
+            "regressed": regressed,
+            "unchanged": unchanged,
+            "changed": changed,
+        },
         "deltas": deltas,
         "comparison_path": str(out_path),
     }
@@ -138,15 +178,15 @@ def run_loop(
         tag = f"{label}-iter{idx + 1}" if label else f"loop-iter{idx + 1}"
         runs.append(run_benchmark(work, split=split, mode=mode, label=tag, sift_bin=sift_bin, sift_python=sift_python, models_dir=models_dir))
 
-    # Extract index_ms series and non-speed accuracy snapshots to verify determinism.
+    # Extract index_ms series and non-speed snapshots (numbers, bools, status) to verify determinism.
     index_ms_by_key: dict[str, list[float]] = {}
-    acc_snapshots: list[dict[str, float]] = []
+    acc_snapshots: list[dict[str, float | bool | str]] = []
     for r in runs:
-        flat = _flatten_numeric(r.get("splits", {}))
+        flat = _flatten_comparable(r.get("splits", {}))
         acc_only = {k: v for k, v in flat.items() if ".speed." not in k}
         acc_snapshots.append(acc_only)
         for k, v in flat.items():
-            if k.endswith(".speed.index_ms"):
+            if k.endswith(".speed.index_ms") and isinstance(v, float):
                 index_ms_by_key.setdefault(k, []).append(v)
 
     timing = {
@@ -157,7 +197,8 @@ def run_loop(
         }
         for k, vs in sorted(index_ms_by_key.items())
     }
-    deterministic = all(snap == acc_snapshots[0] for snap in acc_snapshots[1:])
+    models_consistent = len({r.get("models_available") for r in runs}) == 1
+    deterministic = models_consistent and all(snap == acc_snapshots[0] for snap in acc_snapshots[1:])
     loop_id = f"loop_{int(time.time() * 1000)}"
     out_path = ensure_private_dir(work / "loops") / f"{loop_id}.json"
     report = {
