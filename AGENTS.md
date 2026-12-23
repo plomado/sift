@@ -1,6 +1,6 @@
 # Working on Sift
 
-Read the [requirements](docs/requirements.md), [interface](docs/interface.md) and [current milestone](docs/roadmap.md) before changing behavior. Keep the CLI and HTTP transport thin. Use one query implementation and one result schema.
+Read the [intent](docs/INTENT.md) first, then the [requirements](docs/requirements.md), [interface](docs/interface.md) and [current milestone](docs/roadmap.md) before changing behavior. If a goal conflicts with the intent, follow the intent. Keep the CLI and HTTP transport thin. Use one query implementation and one result schema.
 
 ## Repository boundary
 

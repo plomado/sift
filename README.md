@@ -24,6 +24,7 @@ A receipt photographed on a phone is both a photo and a receipt. A scan of a lea
 
 | Document | Decision it supports |
 | --- | --- |
+| [Intent](docs/INTENT.md) | The standing purpose: a file-agnostic index keyed on content and meaning, not paths |
 | [Product requirements](docs/requirements.md) | What to ship and what to defer |
 | [Architecture](docs/architecture.md) | Component boundaries, runtime layout and scaling |
 | [Data model and lifecycle](docs/data.md) | Identity, evidence, corrections, replay and removal |
