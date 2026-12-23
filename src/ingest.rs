@@ -2112,18 +2112,19 @@ pub fn index(
             counts["partial"] = json!(1);
         }
         let selected_slice = &paths[..selected_count];
-        // Read-only inspection of any existing catalog so --dry-run shows new vs selective upgrade vs unchanged
-        // without creating DB files, taking locks, or hashing files on disk.
-        let ro_cat: Option<Connection> = (|| {
-            let rd =
-                storage::resolve_read_db_dir(home_raw, home, storage_mode, work_dir_opt).ok()?;
-            if !rd.join("catalog.sqlite3").is_file() {
-                return None;
-            }
-            let conn = open(&rd, false).ok()?;
-            conn.execute_batch("BEGIN").ok()?;
-            Some(conn)
-        })();
+        // Strictly zero-write read-only inspection of any existing catalog (or already-synced local
+        // staged read-cache) so --dry-run shows new vs selective upgrade vs unchanged without creating
+        // dirs/DB files, taking locks, syncing caches, or hashing files on disk.
+        let ro_cat: Option<Connection> = if opts.verify {
+            None
+        } else {
+            (|| {
+                let rd = storage::peek_read_db_dir(home_raw, home, storage_mode, work_dir_opt)?;
+                let conn = open(&rd, false).ok()?;
+                conn.execute_batch("BEGIN").ok()?;
+                Some(conn)
+            })()
+        };
         let mut catalog_preview: Option<Value> = None;
         let mut per_path_action: BTreeMap<String, (String, Vec<String>, Option<String>)> =
             BTreeMap::new();
@@ -2158,6 +2159,10 @@ pub fn index(
                 .ok()
                 .flatten()
                 .is_some();
+            let has_plugin_cols = has_attrs
+                && rc
+                    .prepare("SELECT plugin_id, plugin_version FROM asset_attributes LIMIT 0")
+                    .is_ok();
             let source_exists = has_sources
                 && rc
                     .query_row("SELECT 1 FROM sources WHERE alias=?1", [&alias], |_| Ok(()))
@@ -2165,7 +2170,7 @@ pub fn index(
                     .ok()
                     .flatten()
                     .is_some();
-            if source_exists && has_files {
+            if source_exists && has_files && has_attrs {
                 let mut would_index: u64 = 0;
                 let mut would_upgrade: u64 = 0;
                 let mut unchanged_cnt: u64 = 0;
@@ -2183,7 +2188,7 @@ pub fn index(
                     let cur_stamp = stamp(p).ok();
                     let prev_row: Option<(String, Option<String>, Option<String>)> = rc
                         .query_row(
-                            "SELECT stamp, error, hash FROM files WHERE alias=?1 AND path=?2",
+                            "SELECT stamp, error, hash FROM files WHERE alias=?1 AND path=?2 AND present=1",
                             params![alias, rel],
                             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                         )
@@ -2204,10 +2209,28 @@ pub fn index(
                         (Some((old_s, None, Some(h))), Some(cs))
                             if old_s == cs && !h.is_empty() =>
                         {
-                            let evs = if has_attrs {
+                            let evs = if has_plugin_cols {
                                 load_asset_plugin_versions(rc, &h).unwrap_or_default()
                             } else {
-                                BTreeMap::new()
+                                let mut legacy_map = BTreeMap::new();
+                                if let Ok(mut st) = rc.prepare(
+                                    "SELECT attribute, status, extractor FROM asset_attributes WHERE hash=?1",
+                                ) {
+                                    if let Ok(mut rr) = st.query([&h]) {
+                                        while let Ok(Some(r)) = rr.next() {
+                                            if let (Ok(attr), Ok(status), Ok(ext)) = (
+                                                r.get::<_, String>(0),
+                                                r.get::<_, String>(1),
+                                                r.get::<_, String>(2),
+                                            ) {
+                                                let (pid, pver) =
+                                                    plugin::legacy_extractor_to_plugin(&ext, &attr);
+                                                legacy_map.insert(pid, (status, pver));
+                                            }
+                                        }
+                                    }
+                                }
+                                legacy_map
                             };
                             let stale: Vec<String> = req_app
                                 .iter()

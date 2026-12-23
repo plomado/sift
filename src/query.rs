@@ -139,7 +139,9 @@ pub fn status(c: &Connection) -> Result<Value> {
         caps
     };
     let mut failed_files = vec![];
+    let mut failed_files_total: i64 = 0;
     if has_table(c, "files") {
+        failed_files_total = scalar(c, "SELECT count(*) FROM files WHERE error IS NOT NULL")?;
         let mut fst = c.prepare(
             "SELECT alias, path, error FROM files WHERE error IS NOT NULL ORDER BY alias, path LIMIT 20",
         )?;
@@ -156,6 +158,7 @@ pub fn status(c: &Connection) -> Result<Value> {
     "backlog":scalar(c,"SELECT count(*) FROM sources WHERE running=1")?});
     if !failed_files.is_empty() {
         obj["failed_files"] = Value::Array(failed_files);
+        obj["failed_files_total"] = json!(failed_files_total);
     }
     Ok(obj)
 }
@@ -1641,7 +1644,7 @@ fn expand_unquoted_token(tok: &str, next_tok: Option<&str>) -> (String, usize) {
                 || (int_p.len() == 4
                     && int_p
                         .parse::<u32>()
-                        .is_ok_and(|y| !(1900..=2100).contains(&y))));
+                        .is_ok_and(|y| y != 1099 && !(1800..=2100).contains(&y))));
         if (frac_opt.is_some() || had_cur || had_comma || bare_non_year_int)
             && int_p.len() >= 4
             && int_p.bytes().all(|b| b.is_ascii_digit())
@@ -2556,11 +2559,10 @@ pub fn format_index_human(res: &Value) -> String {
                 lines.push(format!("  would upgrade plugins: {}", parts.join(", ")));
             }
             if let Some(upaths) = cp["upgrade_paths"].as_array().filter(|a| !a.is_empty()) {
-                lines.push(format!(
-                    "  would upgrade ({}):",
-                    cp["would_upgrade"].as_u64().unwrap_or(upaths.len() as u64)
-                ));
-                for u in upaths.iter().take(10) {
+                let total_u = cp["would_upgrade"].as_u64().unwrap_or(upaths.len() as u64);
+                lines.push(format!("  would upgrade ({total_u}):"));
+                let shown = upaths.len().min(10);
+                for u in upaths.iter().take(shown) {
                     let p = strip_control(u["path"].as_str().unwrap_or(""));
                     let ps: Vec<String> = u["plugins"]
                         .as_array()
@@ -2573,18 +2575,23 @@ pub fn format_index_human(res: &Value) -> String {
                         .unwrap_or_default();
                     lines.push(format!("    - {p} [{}]", ps.join(", ")));
                 }
+                if total_u > shown as u64 {
+                    lines.push(format!("    ... ({} more)", total_u - shown as u64));
+                }
             }
             if let Some(fpaths) = cp["failed_paths"].as_array().filter(|a| !a.is_empty()) {
-                lines.push(format!(
-                    "  previously failed ({}):",
-                    cp["previous_failed"]
-                        .as_u64()
-                        .unwrap_or(fpaths.len() as u64)
-                ));
-                for f in fpaths.iter().take(10) {
+                let total_f = cp["previous_failed"]
+                    .as_u64()
+                    .unwrap_or(fpaths.len() as u64);
+                lines.push(format!("  previously failed ({total_f}):"));
+                let shown = fpaths.len().min(10);
+                for f in fpaths.iter().take(shown) {
                     let p = strip_control(f["path"].as_str().unwrap_or(""));
                     let r = strip_control(f["reason"].as_str().unwrap_or("error"));
                     lines.push(format!("    - {p} ({r})"));
+                }
+                if total_f > shown as u64 {
+                    lines.push(format!("    ... ({} more)", total_f - shown as u64));
                 }
             }
         }
@@ -2664,12 +2671,21 @@ pub fn format_status_human(res: &Value) -> String {
         }
     }
     if let Some(ffs) = res["failed_files"].as_array().filter(|a| !a.is_empty()) {
-        lines.push(format!("Failed files ({}):", ffs.len()));
+        let total_f = res["failed_files_total"]
+            .as_u64()
+            .unwrap_or(ffs.len() as u64);
+        lines.push(format!("Failed files ({total_f}):"));
         for f in ffs.iter().take(20) {
             let alias = strip_control(f["alias"].as_str().unwrap_or("?"));
             let path = strip_control(f["path"].as_str().unwrap_or("?"));
             let reason = strip_control(f["reason"].as_str().unwrap_or("error"));
             lines.push(format!("  - [{alias}] {path} ({reason})"));
+        }
+        if total_f > ffs.len().min(20) as u64 {
+            lines.push(format!(
+                "  ... ({} more failed file(s))",
+                total_f - ffs.len().min(20) as u64
+            ));
         }
         lines.push("Next: run `sift logs --level error --human` for failure details.".to_string());
     }
@@ -3499,6 +3515,8 @@ mod tests {
             ("(\"12500\" OR \"12,500\")".to_string(), None)
         );
         assert_eq!(build_fts_query("2025"), ("\"2025\"".to_string(), None));
+        assert_eq!(build_fts_query("1899"), ("\"1899\"".to_string(), None));
+        assert_eq!(build_fts_query("1099"), ("\"1099\"".to_string(), None));
         assert_eq!(build_fts_query("\"2450\""), ("\"2450\"".to_string(), None));
         let st_h = format_status_human(&json!({
             "snapshot": "rev_1",

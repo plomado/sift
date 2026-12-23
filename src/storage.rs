@@ -464,6 +464,30 @@ pub fn publish_staged_write(
     Ok(manifest)
 }
 
+pub fn peek_read_db_dir(
+    home_raw: &Path,
+    home: &Path,
+    explicit_storage: StorageMode,
+    explicit_work_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if is_symlink_path(home_raw) {
+        return None;
+    }
+    let manifest_path = home.join(MANIFEST_FILE);
+    if is_symlink_path(&manifest_path) {
+        return None;
+    }
+    if !manifest_path.exists() && explicit_storage != StorageMode::Staged {
+        return home.join(DB_FILE).is_file().then(|| home.to_path_buf());
+    }
+    if !manifest_path.exists() || home.join(LOCK_FILE).exists() {
+        return None;
+    }
+    let work_dir = resolve_work_dir(home, explicit_work_dir, None).ok()?;
+    let cache_dir = work_dir.join("read-cache");
+    cache_dir.join(DB_FILE).is_file().then_some(cache_dir)
+}
+
 pub fn resolve_read_db_dir(
     home_raw: &Path,
     home: &Path,
