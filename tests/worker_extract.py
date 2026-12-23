@@ -273,7 +273,7 @@ def main() -> None:
         check("eml_captured", em_res["captured"] is not None, f"cap={em_res['captured']}")
         check("eml_kind_and_text", "email" in em_res["parts"][0]["kinds"] and "EMLKEY9" in em_res["parts"][0]["text"] and "HTMLBODY9" in em_res["parts"][0]["text"] and "SECRET_JS" not in em_res["parts"][0]["text"], f"em={em_res['parts'][0]['kinds']}")
         em_meta = [e["value"] for e in em_res["parts"][0]["evidence"] if e["field"] == "email_meta"]
-        check("eml_meta_threaded_att", em_meta == [{"has_attachments": True, "attachment_count": 1, "threaded": True}], f"meta={em_meta}")
+        check("eml_meta_threaded_att", em_meta == [{"has_attachments": True, "attachment_count": 1, "threaded": True, "from": "sender@example.invalid", "subject": "Re: Generic notice EMLKEY9"}], f"meta={em_meta}")
         em_mo = extract(eml_path, "email", ocr=False, embed=False, stride=5000, native_text=False)
         check("eml_metadata_only", em_mo["parts"][0]["method"] == "metadata" and em_mo["parts"][0]["text"] == "", f"mo={em_mo}")
 
@@ -315,7 +315,9 @@ def main() -> None:
             zfh.writestr("xl/worksheets/sheet1.xml", '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>')
             zfh.writestr("xl/worksheets/sheet2.xml", '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>INLINETOK7</t></is></c></row></sheetData></worksheet>')
         xr = extract(xlsx_p, "document", ocr=False, embed=False, stride=5000, native_text=True)
-        check("xlsx_2sheet", "spreadsheet" in xr["parts"][0]["kinds"] and "SHAREDTOK7" in xr["parts"][0]["text"] and "INLINETOK7" in xr["parts"][0]["text"])
+        x_all = "\n".join(p["text"] for p in xr["parts"])
+        x_locs = [(p["locator"].get("type"), p["locator"].get("sheet"), p["locator"].get("name")) for p in xr["parts"]]
+        check("xlsx_2sheet", len(xr["parts"]) == 2 and x_locs == [("sheet", 1, "S1"), ("sheet", 2, "S2")] and "spreadsheet" in xr["parts"][1]["kinds"] and "SHAREDTOK7" in x_all and "INLINETOK7" in x_all, f"locs={x_locs}")
 
         # Safe read-only archives (.zip with traversal entry + .tar; never extracted to disk).
         zip_p = td_path / "safe.zip"
@@ -352,7 +354,9 @@ def main() -> None:
         )
         _os.chmod(mbox_p, 0o444)
         mb_res = extract(mbox_p, "email", ocr=False, embed=False, stride=5000, native_text=True)
-        check("mbox_readonly_2msgs", len(mb_res["parts"]) == 2 and "MBOXONE9" in mb_res["parts"][0]["text"] and "MBOXTWO9" in mb_res["parts"][1]["text"], f"n={len(mb_res['parts'])}")
+        mb_locs = [(p["locator"].get("type"), p["locator"].get("message")) for p in mb_res["parts"]]
+        mb_meta2 = [e["value"] for e in mb_res["parts"][1]["evidence"] if e["field"] == "email_meta"][0]
+        check("mbox_readonly_2msgs", len(mb_res["parts"]) == 2 and mb_locs == [("message", 1), ("message", 2)] and "MBOXONE9" in mb_res["parts"][0]["text"] and "MBOXTWO9" in mb_res["parts"][1]["text"] and mb_meta2.get("subject") == "Second MBOXTWO9" and "b@example.invalid" in mb_meta2.get("from", ""), f"locs={mb_locs} meta={mb_meta2}")
 
         # 2. Inline non-text email part (image/png) without filename skips decoding cleanly.
         inl_p = td_path / "inline_bin.eml"
@@ -390,8 +394,8 @@ def main() -> None:
             zfh.writestr("xl/worksheets/sheet2.xml", '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c t="inlineStr"><is><t>FIRST2</t></is></c></row></sheetData></worksheet>')
             zfh.writestr("xl/worksheets/sheet1.xml", '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c t="inlineStr"><is><t>ZERO1</t></is></c></row></sheetData></worksheet>')
         xn_r = extract(xlsx_num, "document", ocr=False, embed=False, stride=5000, native_text=True)
-        xn_txt = xn_r["parts"][0]["text"]
-        check("xlsx_numeric_sheet_order", xn_txt.find("ZERO1") < xn_txt.find("FIRST2") < xn_txt.find("LAST10"), f"txt={xn_txt!r}")
+        xn_txt = "\n".join(p["text"] for p in xn_r["parts"])
+        check("xlsx_numeric_sheet_order", len(xn_r["parts"]) == 3 and xn_txt.find("ZERO1") < xn_txt.find("FIRST2") < xn_txt.find("LAST10"), f"txt={xn_txt!r}")
 
         xlsx_ns = td_path / "prefixed.xlsx"
         with _zf.ZipFile(xlsx_ns, "w") as zfh:

@@ -313,6 +313,29 @@ fn jump_suffix(loc: &Value) -> String {
     if let Some(page) = loc.get("page").and_then(Value::as_i64) {
         return format!("#page={page}");
     }
+    if let Some(msg) = loc.get("message").and_then(Value::as_i64) {
+        return format!("#msg={msg}");
+    }
+    if let Some(sheet) = loc.get("sheet").and_then(Value::as_i64) {
+        let name: String = loc
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|s| {
+                strip_control(s)
+                    .replace('#', "")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(64)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !name.is_empty() {
+            return format!("#sheet={name}");
+        }
+        return format!("#sheet={sheet}");
+    }
     if let Some(ms) = loc.get("at_ms").and_then(Value::as_f64) {
         let sec = (ms / 10.0).round() / 100.0;
         return format!("#t={sec}s");
@@ -1791,22 +1814,12 @@ fn extract_decimal_tokens(raw: &str) -> Vec<String> {
 }
 
 fn build_jump_target(path: &str, loc: &Value) -> String {
-    if let Some(page) = loc.get("page").and_then(Value::as_i64) {
-        return format!("{path}#page={page}");
+    let sfx = jump_suffix(loc);
+    if sfx.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}{sfx}")
     }
-    if let Some(ms) = loc.get("at_ms").and_then(Value::as_f64) {
-        let sec = (ms / 10.0).round() / 100.0;
-        return format!("{path}#t={sec}s");
-    }
-    if let (Some(f), Some(l)) = (
-        loc.get("first").and_then(Value::as_i64),
-        loc.get("last").and_then(Value::as_i64),
-    ) {
-        if l > f {
-            return format!("{path}#L{f}-{l}");
-        }
-    }
-    path.to_string()
 }
 
 fn round3(v: f64) -> f64 {
@@ -1971,6 +1984,27 @@ pub fn format_hits_human(res: &Value) -> String {
                     lines.push(format!("    why: {}{id_tag}", strip_control(why)));
                 } else if !id_tag.is_empty() {
                     lines.push(format!("    id: {}", id_tag.trim_start()));
+                }
+                if let Some(em) = h["evidence"]
+                    .as_array()
+                    .and_then(|ev| ev.iter().find(|e| e["field"] == "email_meta"))
+                    .and_then(|e| e.get("value"))
+                {
+                    let from_s: String = em["from"]
+                        .as_str()
+                        .map(|s| strip_control(s).chars().take(80).collect())
+                        .unwrap_or_default();
+                    let subj_s: String = em["subject"]
+                        .as_str()
+                        .map(|s| strip_control(s).chars().take(100).collect())
+                        .unwrap_or_default();
+                    let meta_parts: Vec<&str> = [from_s.as_str(), subj_s.as_str()]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !meta_parts.is_empty() {
+                        lines.push(format!("    email: {}", meta_parts.join(" · ")));
+                    }
                 }
                 let snip = h["matched_excerpt"]
                     .as_str()
@@ -2284,6 +2318,28 @@ pub fn format_plugins_human(res: &Value) -> String {
 fn format_locator_label(loc: &Value) -> String {
     if let Some(p) = loc["page"].as_i64() {
         return format!("page {p}");
+    }
+    if let Some(m) = loc["message"].as_i64() {
+        return format!("msg {m}");
+    }
+    if let Some(s) = loc["sheet"].as_i64() {
+        let nm: String = loc["name"]
+            .as_str()
+            .map(|v| {
+                strip_control(v)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(48)
+                    .collect()
+            })
+            .unwrap_or_default();
+        return if !nm.is_empty() {
+            format!("sheet {s} ({nm})")
+        } else {
+            format!("sheet {s}")
+        };
     }
     if let Some(ms) = loc["at_ms"].as_f64() {
         let sec = (ms / 10.0).round() / 100.0;
@@ -3279,6 +3335,37 @@ mod tests {
         assert_eq!(
             build_jump_target("v.mp4", &json!({"type":"transcript","at_ms":6500})),
             "v.mp4#t=6.5s"
+        );
+        assert_eq!(
+            build_jump_target("mail.mbox", &json!({"type":"message","message":3})),
+            "mail.mbox#msg=3"
+        );
+        assert_eq!(
+            build_jump_target(
+                "budget.xlsx",
+                &json!({"type":"sheet","sheet":2,"name":"Elec\x1b#trical"})
+            ),
+            "budget.xlsx#sheet=Electrical"
+        );
+        assert_eq!(
+            build_jump_target("budget.xlsx", &json!({"type":"sheet","sheet":2,"name":""})),
+            "budget.xlsx#sheet=2"
+        );
+        assert_eq!(
+            format_locator_label(&json!({"type":"message","message":3})),
+            "msg 3"
+        );
+        assert_eq!(
+            format_locator_label(&json!({"type":"sheet","sheet":2,"name":"Electrical"})),
+            "sheet 2 (Electrical)"
+        );
+        assert_eq!(
+            format_locator_label(&json!({"type":"sheet","sheet":2,"name":""})),
+            "sheet 2"
+        );
+        assert_eq!(
+            format_locator_label(&json!({"type":"tag","name":"confirm"})),
+            "tag confirm"
         );
     }
 

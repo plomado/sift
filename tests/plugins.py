@@ -674,6 +674,43 @@ def main() -> None:
         st_rows = {p["id"]: p for p in json.loads(q5_st_j)["plugins"]}
         assert st_rows["def_tag"]["active_stale_assets"] == 3 and st_rows["def_tag"]["historical_stale_assets"] == 1, st_rows
 
+        # Q-T6: multi-message .mbox (no UNIQUE constraint crash, #msg=N jump, email: header in --human)
+        # and multi-sheet .xlsx (per-sheet #sheet=NAME jump + --group-by-file collapse)
+        q6_src = root / "q6_src"
+        q6_home = root / "q6_home"
+        q6_src.mkdir(mode=0o700)
+        q6_home.mkdir(mode=0o700)
+        (q6_src / "thread.mbox").write_text(
+            "From a@roof.example Mon Oct 06 09:00:00 2025\n"
+            "From: Alice <a@roof.example>\nSubject: Roof Start\nDate: Mon, 06 Oct 2025 09:00:00 +0000\n\n"
+            "Shared roofkw inspection one.\n\n"
+            "From b@roof.example Tue Oct 07 09:00:00 2025\n"
+            "From: Bob <b@roof.example>\nSubject: Gutter Revision\nDate: Tue, 07 Oct 2025 09:00:00 +0000\n\n"
+            "Shared roofkw adds copper flashing $1,920.00.\n",
+            encoding="utf-8",
+        )
+        import zipfile as _zf6
+        with _zf6.ZipFile(q6_src / "plan.xlsx", "w") as zf:
+            zf.writestr("xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="Overview" sheetId="1"/><sheet name="Electrical" sheetId="2"/></sheets></workbook>')
+            zf.writestr("xl/worksheets/sheet1.xml", '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c t="inlineStr"><is><t>planitem general</t></is></c></row></sheetData></worksheet>')
+            zf.writestr("xl/worksheets/sheet2.xml", '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c t="inlineStr"><is><t>planitem EV charger 1650.00</t></is></c></row></sheetData></worksheet>')
+        rc, q6_i, q6_ie = _run([sift_bin, "--home", str(q6_home), "index", "--source", "q6", "--root", str(q6_src), "--human"], env=no_models_env)
+        assert rc == 0 and "2 processed" in q6_i, f"q6 index failed: {rc} {q6_i} {q6_ie}"
+        rc, q6_mb, _ = _run([sift_bin, "--home", str(q6_home), "search", "--text", "copper flashing", "--human"], env=no_models_env)
+        assert rc == 0 and "thread.mbox#msg=2" in q6_mb and "email: Bob <b@roof.example> · Gutter Revision" in q6_mb, q6_mb
+        mb_hit8 = q6_mb.split("[hit:", 1)[1].split()[0]
+        rc, q6_mbi, _ = _run([sift_bin, "--home", str(q6_home), "inspect", mb_hit8, "--human"], env=no_models_env)
+        assert rc == 0 and "msg 2" in q6_mbi and "msg 1" in q6_mbi and "tag " not in q6_mbi, q6_mbi
+        rc, q6_mbg, _ = _run([sift_bin, "--home", str(q6_home), "search", "--text", "roofkw", "--group-by-file", "--human"], env=no_models_env)
+        assert rc == 0 and "also matched:" in q6_mbg and "#msg=" in q6_mbg, q6_mbg
+        rc, q6_xl, _ = _run([sift_bin, "--home", str(q6_home), "search", "--text", "EV charger", "--human"], env=no_models_env)
+        assert rc == 0 and "plan.xlsx#sheet=Electrical" in q6_xl and "native_text/3.1.0" in q6_xl, q6_xl
+        xl_hit8 = q6_xl.split("[hit:", 1)[1].split()[0]
+        rc, q6_xli, _ = _run([sift_bin, "--home", str(q6_home), "inspect", xl_hit8, "--human"], env=no_models_env)
+        assert rc == 0 and "sheet 2 (Electrical)" in q6_xli and "tag Electrical" not in q6_xli, q6_xli
+        rc, q6_xlg, _ = _run([sift_bin, "--home", str(q6_home), "search", "--text", "planitem", "--group-by-file", "--human"], env=no_models_env)
+        assert rc == 0 and "also matched:" in q6_xlg and "#sheet=" in q6_xlg, q6_xlg
+
         # 10. Originals untouched
         for name, old_sha in orig_hashes.items():
             assert _sha256(src / name) == old_sha, f"original modified: {name}"

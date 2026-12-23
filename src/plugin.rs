@@ -21,7 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const PLUGIN_METADATA_VER: &str = "metadata/1.0.0";
-pub const PLUGIN_NATIVE_TEXT_VER: &str = "native_text/3.0.0";
+pub const PLUGIN_NATIVE_TEXT_VER: &str = "native_text/3.1.0";
 pub const PLUGIN_OCR_VER: &str = "ocr/1.3.0";
 pub const PLUGIN_VISUAL_EMBED_VER: &str = "visual_embed/1.0.0";
 pub const PLUGIN_AUDIO_TRANSCRIPT_ID: &str = "audio_transcript";

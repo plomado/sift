@@ -658,6 +658,12 @@ def _extract_email_message(msg):
         "attachment_count": len(attachments),
         "threaded": threaded,
     }
+    raw_from = msg.get("From")
+    if raw_from:
+        meta_val["from"] = " ".join(str(raw_from).split())[:160]
+    raw_subj = msg.get("Subject")
+    if raw_subj:
+        meta_val["subject"] = " ".join(str(raw_subj).split())[:160]
     return captured, "\n".join(lines), meta_val
 
 
@@ -696,7 +702,7 @@ def _extract_email(path, native_text):
             total_chars += len(txt)
             parts.append(
                 _make_typed_segment(
-                    dict(type="document"), txt, "email", "email_meta", emeta
+                    dict(type="message", message=msg_count), txt, "email", "email_meta", emeta
                 )
             )
 
@@ -758,10 +764,11 @@ def _extract_structured(path):
                 (n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")),
                 key=_sheet_key,
             )
-            out_lines = []
+            sheet_parts = []
             for idx, ws in enumerate(ws_names):
-                title = sheet_titles[idx] if idx < len(sheet_titles) else ws
-                out_lines.append(f"Sheet: {title}")
+                title = sheet_titles[idx] if idx < len(sheet_titles) else f"Sheet{idx + 1}"
+                clean_title = " ".join(str(title).split())[:64]
+                out_lines = [f"Sheet: {title}"]
                 ws_root = _xml_safe_parse(_read_zip_member_bounded(zf, ws, budget=budget))
                 for row in ws_root.iter():
                     if _strip_ns(row.tag) != "row":
@@ -786,13 +793,29 @@ def _extract_structured(path):
                             cells.append(val)
                     if cells:
                         out_lines.append(" | ".join(cells))
-            return _make_typed_segment(
-                dict(type="document"),
-                "\n".join(out_lines),
-                "spreadsheet",
-                "structured_meta",
-                {"format": "xlsx", "sheets": len(ws_names)},
-            )
+                sheet_parts.append(
+                    _make_typed_segment(
+                        dict(type="sheet", sheet=idx + 1, name=clean_title),
+                        "\n".join(out_lines),
+                        "spreadsheet",
+                        "structured_meta",
+                        {
+                            "format": "xlsx",
+                            "sheets": len(ws_names),
+                            "sheet": idx + 1,
+                            "name": clean_title,
+                        },
+                    )
+                )
+            if not sheet_parts:
+                return _make_typed_segment(
+                    dict(type="document"),
+                    "",
+                    "spreadsheet",
+                    "structured_meta",
+                    {"format": "xlsx", "sheets": 0},
+                )
+            return sheet_parts
 
     if path.stat().st_size > 10_000_000:
         raise ValueError("text_limit")
@@ -1156,7 +1179,11 @@ def extract(path, media, ocr, embed, stride, native_text=True):
         )
         parts.append(segment(dict(type="document"), "\n".join(lines)))
     elif path.suffix.lower() in (".csv", ".json", ".html", ".htm", ".xml", ".xlsx"):
-        parts.append(_extract_structured(path))
+        s_res = _extract_structured(path)
+        if isinstance(s_res, list):
+            parts.extend(s_res)
+        else:
+            parts.append(s_res)
     else:
         if path.stat().st_size > 2_000_000:
             raise ValueError("text_limit")
