@@ -895,6 +895,58 @@ def main() -> None:
                 assert rc == 0 and "1 processed" in q10_out and ferr is None, (ver, rc, q10_out, ferr)
                 assert rc_st == 0 and "coverage=complete" in q10_st and "Failed" not in q10_st, (ver, q10_st)
 
+        # plugin-only v1-succeed -> v2-fail keeps v1 searchable, files.error=None, and surfaces Failed plugin records.
+        q10_ok_home = root / "q10_ok_home"
+        q10_ok_home.mkdir(mode=0o700)
+        for ver, fail in (("1.0.0", False), ("2.0.0", True)):
+            po_p.write_text(
+                "#!/usr/bin/env python3\nimport json, sys\n"
+                f"VER = {ver!r}\n"
+                "if len(sys.argv) > 1 and sys.argv[1] == '--manifest':\n"
+                "    print(json.dumps({'id':'tag_only','version':VER,'media':['document'],'enabled_by_default':False}))\n"
+                "    raise SystemExit(0)\n"
+                "sys.stdin.readline()\n"
+                + ("print(json.dumps({'error':'tagger_regressed_' + VER}))\n" if fail else
+                   "print(json.dumps({'ok':{'plugin_id':'tag_only','plugin_version':VER,'records':[{'locator':{'type':'tag','name':'t'},'text':'tag_v1_kept','kinds':['unknown']}]}}))\n"),
+                encoding="utf-8",
+            )
+            os.chmod(po_p, 0o700)
+            rc, _, _ = _run([sift_bin, "--home", str(q10_ok_home), "--plugin-dir", str(q10_pdir), "index", "--source", "po", "--root", str(q10_po_src), "--plugins", "tag_only"], env=no_models_env)
+            con = sqlite3.connect(q10_ok_home / "catalog.sqlite3")
+            ferr = con.execute("SELECT error FROM files WHERE path='only.txt'").fetchone()[0]
+            con.close()
+            if not fail:
+                assert rc == 0 and ferr is None, (ver, rc, ferr)
+            else:
+                assert rc == 4 and ferr is None, (ver, rc, ferr)
+                rc_st, q10_ok_st, _ = _run([sift_bin, "--home", str(q10_ok_home), "--plugin-dir", str(q10_pdir), "status", "--human"], env=no_models_env)
+                assert rc_st == 0 and "Failed plugin records (1):" in q10_ok_st and "Failed files" not in q10_ok_st, q10_ok_st
+                rc_s, q10_ok_s, _ = _run([sift_bin, "--home", str(q10_ok_home), "search", "--text", "tag_v1_kept", "--fields", "id,path"], env=no_models_env)
+                assert rc_s == 0 and json.loads(q10_ok_s)["total"] == 1, q10_ok_s
+
+        # sha-only asset + external plugin fail -> retry fail keeps files.error populated and failed=1.
+        q10_sha_home = root / "q10_sha_home"
+        q10_sha_home.mkdir(mode=0o700)
+        rc, _, err = _run([sift_bin, "--home", str(q10_sha_home), "index", "--source", "po", "--root", str(q10_po_src), "--attributes", "none"], env=no_models_env)
+        assert rc == 0, err
+        for ver in ("1.0.0", "2.0.0"):
+            po_p.write_text(
+                "#!/usr/bin/env python3\nimport json, sys\n"
+                f"VER = {ver!r}\n"
+                "if len(sys.argv) > 1 and sys.argv[1] == '--manifest':\n"
+                "    print(json.dumps({'id':'tag_only','version':VER,'media':['document'],'enabled_by_default':False}))\n"
+                "    raise SystemExit(0)\n"
+                "sys.stdin.readline()\n"
+                "print(json.dumps({'error':'sha_boom_' + VER}))\n",
+                encoding="utf-8",
+            )
+            os.chmod(po_p, 0o700)
+            rc, _, _ = _run([sift_bin, "--home", str(q10_sha_home), "--plugin-dir", str(q10_pdir), "index", "--source", "po", "--root", str(q10_po_src), "--plugins", "tag_only"], env=no_models_env)
+            con = sqlite3.connect(q10_sha_home / "catalog.sqlite3")
+            ferr = con.execute("SELECT error FROM files WHERE path='only.txt'").fetchone()[0]
+            con.close()
+            assert rc == 4 and ferr == f"plugin_error:sha_boom_{ver}", (ver, rc, ferr)
+
         # 10. Originals untouched
         for name, old_sha in orig_hashes.items():
             assert _sha256(src / name) == old_sha, f"original modified: {name}"

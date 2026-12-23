@@ -1618,16 +1618,14 @@ fn parse_numeric_date_full(tok: &str) -> Option<(i32, u32, u32)> {
 
 const INVARIANT_S_WORDS: &[&str] = &[
     "this",
+    "these",
+    "those",
+    "means",
     "does",
     "goes",
     "plus",
     "thus",
     "less",
-    "loss",
-    "pass",
-    "miss",
-    "boss",
-    "mass",
     "always",
     "sometimes",
     "perhaps",
@@ -1666,7 +1664,7 @@ const INVARIANT_S_WORDS: &[&str] = &[
 
 fn plural_singular_variant(tok: &str) -> Option<String> {
     let clean = trim_edge_punct(tok).trim_end_matches('.');
-    if !clean.bytes().all(|b| b.is_ascii_alphabetic()) {
+    if clean.is_empty() || !clean.bytes().all(|b| b.is_ascii_alphabetic()) {
         return None;
     }
     let w = clean.to_ascii_lowercase();
@@ -1675,14 +1673,36 @@ fn plural_singular_variant(tok: &str) -> Option<String> {
     }
     let len = w.len();
     if w.ends_with('s') {
-        if w.ends_with("ss")
-            || w.ends_with("us")
+        if w.ends_with("sses") && len >= 6 {
+            return Some(w[..len - 2].to_string());
+        }
+        if w.ends_with("ss") && len >= 4 {
+            return Some(format!("{w}es"));
+        }
+        if w.ends_with("us")
             || w.ends_with("is")
             || w.ends_with("as")
             || w.ends_with("os")
             || w.ends_with("ics")
         {
             return None;
+        }
+        if matches!(
+            w.as_str(),
+            "movies"
+                | "cookies"
+                | "zombies"
+                | "brownies"
+                | "selfies"
+                | "calories"
+                | "beanies"
+                | "hoodies"
+                | "veggies"
+                | "genies"
+                | "goalies"
+                | "hippies"
+        ) {
+            return Some(w[..len - 1].to_string());
         }
         if w.ends_with("ies") && len >= 5 {
             return Some(format!("{}y", &w[..len - 3]));
@@ -1985,6 +2005,24 @@ fn expand_unquoted_token(tok: &str, next_tok: Option<&str>) -> (String, usize) {
             "({} + {} + {})",
             quote_fts(&yyyy),
             quote_fts(&mm_pad),
+            quote_fts(&dd_pad)
+        ));
+        push_uniq(format!(
+            "({} + {} + {})",
+            quote_fts(&yyyy),
+            quote_fts(&mm_plain),
+            quote_fts(&dd_plain)
+        ));
+        push_uniq(format!(
+            "({} + {} + {})",
+            quote_fts(&yyyy),
+            quote_fts(&mm_pad),
+            quote_fts(&dd_plain)
+        ));
+        push_uniq(format!(
+            "({} + {} + {})",
+            quote_fts(&yyyy),
+            quote_fts(&mm_plain),
             quote_fts(&dd_pad)
         ));
         if let Some(grp) = month_num_to_names(mm) {
@@ -3861,10 +3899,43 @@ mod tests {
         assert_eq!(
             build_fts_query("05/03/2025"),
             (
-                "((\"05\" + \"03\" + \"2025\") OR (\"5\" + \"3\" + \"2025\") OR (\"05\" + \"3\" + \"2025\") OR (\"5\" + \"03\" + \"2025\") OR (\"2025\" + \"05\" + \"03\") OR (\"may\" AND (\"3\" OR \"03\" OR \"three\") AND \"2025\"))".to_string(),
+                "((\"05\" + \"03\" + \"2025\") OR (\"5\" + \"3\" + \"2025\") OR (\"05\" + \"3\" + \"2025\") OR (\"5\" + \"03\" + \"2025\") OR (\"2025\" + \"05\" + \"03\") OR (\"2025\" + \"5\" + \"3\") OR (\"2025\" + \"05\" + \"3\") OR (\"2025\" + \"5\" + \"03\") OR (\"may\" AND (\"3\" OR \"03\" OR \"three\") AND \"2025\"))".to_string(),
                 None
             )
         );
+        for d in [
+            "5/3/2025",
+            "05-03-2025",
+            "2025-05-03",
+            "2025-5-3",
+            "2025/05/03",
+            "05/03/2025,",
+        ] {
+            let (expr, boost) = build_fts_query(d);
+            assert!(
+                expr.contains("(\"2025\" + \"5\" + \"3\")")
+                    && expr.contains("(\"may\" AND (\"3\" OR \"03\" OR \"three\") AND \"2025\")"),
+                "{d}: {expr}"
+            );
+            assert_eq!(boost, None, "{d}");
+        }
+        assert!(build_fts_query("02/29/2024")
+            .0
+            .contains("(\"feb\" OR \"february\")"));
+        assert_eq!(
+            build_fts_query("02/29/2025"),
+            ("\"02/29/2025\"".to_string(), None)
+        );
+        assert_eq!(
+            build_fts_query("13/01/2025"),
+            ("\"13/01/2025\"".to_string(), None)
+        );
+        assert_eq!(build_fts_query("3/4"), ("\"3/4\"".to_string(), None));
+        let (md_expr, md_boost) = build_fts_query("05/03/2025 foo");
+        assert!(
+            md_expr.contains("(\"2025\" + \"5\" + \"3\")") && md_expr.ends_with(" AND \"foo\"")
+        );
+        assert_eq!(md_boost, Some("05/03/2025 foo".to_string()));
         assert_eq!(
             build_fts_query("\"05/03/2025\""),
             ("\"05/03/2025\"".to_string(), None)
@@ -3872,6 +3943,14 @@ mod tests {
         assert_eq!(
             build_fts_query("02/31/2025"),
             ("\"02/31/2025\"".to_string(), None)
+        );
+        assert_eq!(
+            build_fts_query("policies."),
+            ("(\"policies\" OR \"policy\")".to_string(), None)
+        );
+        assert_eq!(
+            build_fts_query("policy"),
+            ("(\"policy\" OR \"policies\")".to_string(), None)
         );
         assert_eq!(
             build_fts_query("policies"),
@@ -3895,8 +3974,22 @@ mod tests {
         );
         assert_eq!(
             build_fts_query("address"),
-            ("\"address\"".to_string(), None)
+            ("(\"address\" OR \"addresses\")".to_string(), None)
         );
+        assert_eq!(
+            build_fts_query("addresses"),
+            ("(\"addresses\" OR \"address\")".to_string(), None)
+        );
+        assert_eq!(
+            build_fts_query("movies"),
+            ("(\"movies\" OR \"movie\")".to_string(), None)
+        );
+        assert_eq!(build_fts_query("these"), ("\"these\"".to_string(), None));
+        assert_eq!(build_fts_query("less"), ("\"less\"".to_string(), None));
+        assert_eq!(build_fts_query("across"), ("\"across\"".to_string(), None));
+        assert_eq!(build_fts_query("unless"), ("\"unless\"".to_string(), None));
+        assert_eq!(build_fts_query("café"), ("\"café\"".to_string(), None));
+        assert_eq!(build_fts_query("..."), ("\"...\"".to_string(), None));
         assert_eq!(build_fts_query("status"), ("\"status\"".to_string(), None));
         assert_eq!(
             build_fts_query("circuit fourteen"),
