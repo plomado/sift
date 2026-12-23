@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import HARNESS_VERSION, ensure_private_dir, guard_work_dir, write_private_json
+from . import HARNESS_VERSION, ensure_private_dir, guard_work_dir, timing_coordination_lock, write_private_json
 from .runner import run_benchmark
 
 
@@ -86,11 +86,12 @@ def compare_runs(work_dir: Path | str, baseline_ref: str, candidate_ref: str) ->
         or base.get("mode") != cand.get("mode")
         or base.get("harness_version") != cand.get("harness_version")
         or base.get("models_available") != cand.get("models_available")
+        or base.get("frozen_eval_lock_sha256") != cand.get("frozen_eval_lock_sha256")
     ):
         raise ValueError(
             "Incompatible runs: "
-            f"baseline=(v={base.get('harness_version')},split={base.get('split')},mode={base.get('mode')},models={base.get('models_available')}) "
-            f"vs candidate=(v={cand.get('harness_version')},split={cand.get('split')},mode={cand.get('mode')},models={cand.get('models_available')})"
+            f"baseline=(v={base.get('harness_version')},split={base.get('split')},mode={base.get('mode')},models={base.get('models_available')},eval_lock={base.get('frozen_eval_lock_sha256')}) "
+            f"vs candidate=(v={cand.get('harness_version')},split={cand.get('split')},mode={cand.get('mode')},models={cand.get('models_available')},eval_lock={cand.get('frozen_eval_lock_sha256')})"
         )
 
     b_vals = _flatten_comparable(base.get("splits", {}))
@@ -168,15 +169,31 @@ def run_loop(
     sift_bin: Path | None = None,
     sift_python: Path | None = None,
     models_dir: Path | None = None,
+    *,
+    lock_path: Path | None = None,
+    wait_lock: bool = True,
+    lock_timeout_s: float = 300.0,
 ) -> dict[str, Any]:
-    """Run N repeatable benchmark iterations and measure timing variance + accuracy determinism."""
+    """Run N repeatable benchmark iterations under one exclusive timing lock and check determinism/variance."""
     if iterations < 1 or iterations > 20:
         raise ValueError("iterations must be between 1 and 20")
     work = guard_work_dir(work_dir)
     runs: list[dict[str, Any]] = []
-    for idx in range(iterations):
-        tag = f"{label}-iter{idx + 1}" if label else f"loop-iter{idx + 1}"
-        runs.append(run_benchmark(work, split=split, mode=mode, label=tag, sift_bin=sift_bin, sift_python=sift_python, models_dir=models_dir))
+    with timing_coordination_lock(lock_path, wait=wait_lock, timeout_s=lock_timeout_s) as lock_info:
+        for idx in range(iterations):
+            tag = f"{label}-iter{idx + 1}" if label else f"loop-iter{idx + 1}"
+            runs.append(
+                run_benchmark(
+                    work,
+                    split=split,
+                    mode=mode,
+                    label=tag,
+                    sift_bin=sift_bin,
+                    sift_python=sift_python,
+                    models_dir=models_dir,
+                    _lock_info=lock_info,
+                )
+            )
 
     # Extract index_ms series and non-speed snapshots (numbers, bools, status) to verify determinism.
     index_ms_by_key: dict[str, list[float]] = {}
@@ -210,6 +227,7 @@ def run_loop(
         "run_ids": [r["run_id"] for r in runs],
         "accuracy_deterministic": deterministic,
         "originals_unchanged_all": all(r["originals_unchanged"] for r in runs),
+        "timing_coordination": lock_info,
         "timing": timing,
         "loop_report_path": str(out_path),
     }

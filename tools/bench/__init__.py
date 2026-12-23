@@ -2,22 +2,30 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import tempfile
+import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
-HARNESS_VERSION = "1.1.0"
+HARNESS_VERSION = "2.0.0"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PUBLIC100_MANIFEST = REPO_ROOT / "tools" / "public100.json"
 DEFAULT_RUNTIME = Path.home() / "Library" / "Application Support" / "Plomado" / "Sift" / "0.1-2"
 DEFAULT_SIFT_BIN = Path.home() / ".local" / "bin" / "sift"
+DEFAULT_TIMING_LOCK = Path.home() / "Library" / "Application Support" / "Plomado" / "Sift" / ".bench-timing.lock"
 FORBIDDEN_ROOTS = (
     REPO_ROOT,
     Path("/Volumes/share"),
 )
+
+
+class BenchmarkLockContentionError(RuntimeError):
+    """Raised when another benchmark run holds the exclusive timing coordination lock."""
 
 
 def _is_within(child: Path, parent: Path) -> bool:
@@ -86,3 +94,66 @@ def append_private_jsonl(path: Path, payload: Any) -> Path:
     finally:
         os.close(fd)
     return path
+
+
+def _validate_no_symlinks(raw: Path) -> Path:
+    probe = raw.expanduser()
+    if not probe.is_absolute():
+        probe = Path.cwd() / probe
+    for anc in (probe, *probe.parents):
+        if anc.exists() or anc.is_symlink():
+            if anc.is_symlink() and anc not in (Path("/var"), Path("/tmp"), Path("/etc")):
+                raise ValueError(f"Refusing symlink path in benchmark timing lock: {anc}")
+    return probe.resolve()
+
+
+@contextmanager
+def timing_coordination_lock(
+    lock_path: Path | None = None,
+    *,
+    wait: bool = True,
+    timeout_s: float = 300.0,
+) -> Iterator[dict[str, Any]]:
+    """Serialize benchmark timing runs across processes via an exclusive 0600 flock file."""
+    env_lock = os.environ.get("SIFT_BENCH_LOCK")
+    target = Path(lock_path) if lock_path is not None else (Path(env_lock) if env_lock else DEFAULT_TIMING_LOCK)
+    resolved = _validate_no_symlinks(target)
+    ensure_private_dir(resolved.parent)
+    fd = os.open(str(resolved), os.O_RDWR | os.O_CREAT, 0o600)
+    os.fchmod(fd, 0o600)
+    t0 = time.monotonic()
+    acquired = False
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                elapsed = time.monotonic() - t0
+                if not wait:
+                    raise BenchmarkLockContentionError(
+                        f"Benchmark timing lock is busy: {resolved} (re-run without --no-wait-lock or wait for active run)"
+                    )
+                if elapsed >= timeout_s:
+                    raise BenchmarkLockContentionError(
+                        f"Timed out after {timeout_s:.1f}s waiting for benchmark timing lock: {resolved}"
+                    )
+                time.sleep(0.05)
+        wait_ms = (time.monotonic() - t0) * 1000.0
+        meta = json.dumps({"pid": os.getpid(), "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}) + "\n"
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, meta.encode("utf-8"))
+        yield {
+            "lock_coordinated": True,
+            "lock_path": str(resolved),
+            "lock_wait_ms": round(wait_ms, 2),
+        }
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)

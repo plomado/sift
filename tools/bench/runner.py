@@ -28,9 +28,10 @@ from . import (
     ensure_private_dir,
     guard_work_dir,
     sha256_file,
+    timing_coordination_lock,
     write_private_json,
 )
-from .corpus import audit_leakage
+from .corpus import SPLITS, audit_leakage
 
 UNSUPPORTED_CAPABILITIES = {
     "email_header_body_extraction": {"status": "unsupported", "score": None, "reason": "No offline .eml extractor; SHA+location only."},
@@ -50,6 +51,15 @@ SUBJECTIVE_DIMENSIONS = {
 }
 
 SUPPORTED_MODES = ("sha-only", "staged-sha-only", "full", "all-modes")
+SUPPORTED_SPLITS = ("dev", "validation", "frozen_eval", "all")
+SPLIT_ROLES = {
+    "dev": "development",
+    "validation": "validation_same_template",
+    "frozen_eval": "frozen_evaluation_disjoint_templates",
+}
+GENERALIZATION_DISCLAIMER = (
+    "Synthetic template/layout/scenario evaluation only; does not claim or prove real-world generalization."
+)
 
 
 def _ratio(num: int, den: int) -> dict[str, Any]:
@@ -531,27 +541,20 @@ def _score_full_mode(
     return summary, file_results
 
 
-def run_benchmark(
-    work_dir: Path | str,
-    split: str = "dev",
-    mode: str = "all-modes",
-    label: str | None = None,
-    sift_bin: Path | None = None,
-    sift_python: Path | None = None,
-    models_dir: Path | None = None,
+def _execute_benchmark_unlocked(
+    work: Path,
+    leakage: dict[str, Any],
+    split: str,
+    mode: str,
+    label: str | None,
+    sift_bin: Path | None,
+    sift_python: Path | None,
+    models_dir: Path | None,
+    lock_info: dict[str, Any],
 ) -> dict[str, Any]:
-    """Execute a local content-isolated benchmark run and emit ONLY non-content summary data."""
-    if split not in ("dev", "holdout", "all"):
-        raise ValueError(f"Unsupported split: {split}")
-    if mode not in SUPPORTED_MODES:
-        raise ValueError(f"Unsupported mode: {mode}")
-    work = guard_work_dir(work_dir)
-    leakage = audit_leakage(work)
-    if not leakage["passed"]:
-        raise RuntimeError("Leakage audit failed; refusing to run benchmark")
-
+    load_start = [round(x, 3) for x in os.getloadavg()]
     binary, env, models_ok = _resolve_env(sift_bin, sift_python, models_dir)
-    splits = ["dev", "holdout"] if split == "all" else [split]
+    splits = list(SPLITS) if split == "all" else [split]
     modes = ["sha-only", "staged-sha-only", "full"] if mode == "all-modes" else [mode]
 
     run_id = f"b_{int(time.time() * 1000)}_{os.getpid()}"
@@ -584,17 +587,21 @@ def run_benchmark(
             orig_ok = _check_originals(corpus_dir, gt["files"])
             all_originals_ok = all_originals_ok and orig_ok
             split_summaries[sp] = {
+                "split_role": SPLIT_ROLES[sp],
                 "file_count": len(gt["files"]),
                 "counts_by_category": cat_counts,
                 "counts_by_usefulness_tier": tier_counts,
                 "originals_unchanged": orig_ok,
                 "modes": mode_out,
             }
-            det_name = "holdout_private.json" if sp == "holdout" else "dev_detail_local.json"
+            det_name = "frozen_eval_private.json" if sp == "frozen_eval" else f"{sp}_detail_local.json"
             det_path = run_dir / det_name
             write_private_json(det_path, {"run_id": run_id, "split": sp, "modes": mode_details})
             detail_paths[sp] = str(det_path)
 
+    load_end = [round(x, 3) for x in os.getloadavg()]
+    eval_lock_sha = leakage.get("frozen_eval_lock_sha256") if "frozen_eval" in splits else None
+    timing_coord = dict(lock_info, load_avg_start=load_start, load_avg_end=load_end)
     summary = {
         "harness_version": HARNESS_VERSION,
         "run_id": run_id,
@@ -605,6 +612,9 @@ def run_benchmark(
         "models_available": models_ok,
         "originals_unchanged": all_originals_ok,
         "leakage_audit_passed": leakage["passed"],
+        "frozen_eval_lock_sha256": eval_lock_sha,
+        "timing_coordination": timing_coord,
+        "generalization_disclaimer": GENERALIZATION_DISCLAIMER,
         "splits": split_summaries,
         "unsupported_capabilities": UNSUPPORTED_CAPABILITIES,
         "subjective_dimensions": SUBJECTIVE_DIMENSIONS,
@@ -622,6 +632,43 @@ def run_benchmark(
         "split": split,
         "mode": mode,
         "originals_unchanged": all_originals_ok,
+        "frozen_eval_lock_sha256": eval_lock_sha,
         "summary_path": str(run_dir / "summary.json"),
     })
     return summary
+
+
+def run_benchmark(
+    work_dir: Path | str,
+    split: str = "dev",
+    mode: str = "all-modes",
+    label: str | None = None,
+    sift_bin: Path | None = None,
+    sift_python: Path | None = None,
+    models_dir: Path | None = None,
+    *,
+    lock_path: Path | None = None,
+    wait_lock: bool = True,
+    lock_timeout_s: float = 300.0,
+    _lock_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Execute a lock-coordinated, local content-isolated benchmark run emitting ONLY non-content data."""
+    if split == "holdout":
+        raise ValueError(
+            "Split 'holdout' was relabeled in v2.0.0: use 'validation' (same-template split) "
+            "or 'frozen_eval' (disjoint-template frozen evaluation split)"
+        )
+    if split not in SUPPORTED_SPLITS:
+        raise ValueError(f"Unsupported split: {split}")
+    if mode not in SUPPORTED_MODES:
+        raise ValueError(f"Unsupported mode: {mode}")
+    work = guard_work_dir(work_dir)
+    leakage = audit_leakage(work)
+    if not leakage["passed"]:
+        raise RuntimeError("Leakage audit failed; refusing to run benchmark")
+
+    if _lock_info is not None:
+        return _execute_benchmark_unlocked(work, leakage, split, mode, label, sift_bin, sift_python, models_dir, _lock_info)
+
+    with timing_coordination_lock(lock_path, wait=wait_lock, timeout_s=lock_timeout_s) as lock_info:
+        return _execute_benchmark_unlocked(work, leakage, split, mode, label, sift_bin, sift_python, models_dir, lock_info)

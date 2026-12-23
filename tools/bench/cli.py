@@ -10,7 +10,15 @@ from pathlib import Path
 from . import HARNESS_VERSION
 from .compare import compare_runs, run_loop
 from .corpus import SPLIT_COUNTS, audit_leakage, generate_corpus
-from .runner import SUBJECTIVE_DIMENSIONS, SUPPORTED_MODES, UNSUPPORTED_CAPABILITIES, run_benchmark
+from .runner import (
+    GENERALIZATION_DISCLAIMER,
+    SPLIT_ROLES,
+    SUBJECTIVE_DIMENSIONS,
+    SUPPORTED_MODES,
+    SUPPORTED_SPLITS,
+    UNSUPPORTED_CAPABILITIES,
+    run_benchmark,
+)
 
 
 def _print_json(payload: dict) -> None:
@@ -20,49 +28,66 @@ def _print_json(payload: dict) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="tools/benchmark.py",
-        description="Reusable, local-only, content-isolated 250-file Sift benchmark harness.",
+        description="Reusable, local-only, content-isolated 350-file Sift benchmark harness (v2.0.0).",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_gen = sub.add_parser("generate", help="Generate the 250-file corpus (175 dev / 75 holdout) outside Git")
+    p_gen = sub.add_parser("generate", help="Generate the 350-file corpus (175 dev / 75 validation / 100 frozen_eval) outside Git")
     p_gen.add_argument("--work-dir", required=True, type=Path)
-    p_gen.add_argument("--dev-seed", default="sift-bench250-dev-v1")
-    p_gen.add_argument("--holdout-salt", default=None, help="Optional salt string for independent holdout generation")
-    p_gen.add_argument("--overwrite", action="store_true")
+    p_gen.add_argument("--dev-seed", default="sift-bench-v2-dev")
+    p_gen.add_argument("--validation-salt", default=None, help="Optional salt for independent validation split")
+    p_gen.add_argument("--eval-salt", default=None, help="Optional salt for independent frozen_eval split")
+    p_gen.add_argument("--overwrite", action="store_true", help="Regenerate dev/validation (preserves frozen_eval unless --force-unfreeze-eval)")
+    p_gen.add_argument("--force-unfreeze-eval", action="store_true", help="Explicitly regenerate and re-lock frozen_eval (requires --overwrite)")
 
-    p_aud = sub.add_parser("audit-leakage", help="Verify split counts, SHA uniqueness, and zero dev/holdout/public100 leakage")
+    p_aud = sub.add_parser("audit-leakage", help="Verify 3-way split counts, SHA uniqueness, freeze lock, and structural separation")
     p_aud.add_argument("--work-dir", required=True, type=Path)
 
-    p_run = sub.add_parser("run", help="Run a benchmark split/mode locally and emit only non-content metrics")
+    p_run = sub.add_parser("run", help="Run a lock-coordinated benchmark split/mode locally and emit only non-content metrics")
     p_run.add_argument("--work-dir", required=True, type=Path)
-    p_run.add_argument("--split", choices=("dev", "holdout", "all"), default="dev")
+    p_run.add_argument("--split", choices=SUPPORTED_SPLITS, default="dev")
     p_run.add_argument("--mode", choices=SUPPORTED_MODES, default="all-modes")
     p_run.add_argument("--label", default=None)
     p_run.add_argument("--sift-bin", type=Path, default=None)
     p_run.add_argument("--sift-python", type=Path, default=None)
     p_run.add_argument("--models-dir", type=Path, default=None)
+    p_run.add_argument("--lock-file", type=Path, default=None, help="Optional path for exclusive timing coordination flock file")
+    p_run.add_argument("--no-wait-lock", action="store_true", help="Fail immediately if another benchmark holds the timing lock")
+    p_run.add_argument("--lock-timeout", type=float, default=300.0, help="Seconds to wait for the timing lock (default: 300)")
 
     p_cmp = sub.add_parser("compare", help="Compare two compatible benchmark runs (run_id, latest, latest-1, or JSON path)")
     p_cmp.add_argument("--work-dir", required=True, type=Path)
     p_cmp.add_argument("--baseline", required=True)
     p_cmp.add_argument("--candidate", required=True)
 
-    p_loop = sub.add_parser("loop", help="Run N repeatable benchmark iterations and check determinism/variance")
+    p_loop = sub.add_parser("loop", help="Run N repeatable benchmark iterations under one exclusive timing lock")
     p_loop.add_argument("--work-dir", required=True, type=Path)
-    p_loop.add_argument("--split", choices=("dev", "holdout", "all"), default="dev")
+    p_loop.add_argument("--split", choices=SUPPORTED_SPLITS, default="dev")
     p_loop.add_argument("--mode", choices=SUPPORTED_MODES, default="sha-only")
     p_loop.add_argument("--iterations", type=int, default=2)
     p_loop.add_argument("--label", default=None)
     p_loop.add_argument("--sift-bin", type=Path, default=None)
     p_loop.add_argument("--sift-python", type=Path, default=None)
     p_loop.add_argument("--models-dir", type=Path, default=None)
+    p_loop.add_argument("--lock-file", type=Path, default=None)
+    p_loop.add_argument("--no-wait-lock", action="store_true")
+    p_loop.add_argument("--lock-timeout", type=float, default=300.0)
 
     sub.add_parser("inspect-capabilities", help="List scored, unsupported, and subjective dimensions without touching files")
 
     args = parser.parse_args(argv)
     try:
         if args.cmd == "generate":
-            _print_json(generate_corpus(args.work_dir, dev_seed=args.dev_seed, holdout_salt=args.holdout_salt, overwrite=args.overwrite))
+            _print_json(
+                generate_corpus(
+                    args.work_dir,
+                    dev_seed=args.dev_seed,
+                    validation_salt=args.validation_salt,
+                    eval_salt=args.eval_salt,
+                    overwrite=args.overwrite,
+                    force_unfreeze_eval=args.force_unfreeze_eval,
+                )
+            )
         elif args.cmd == "audit-leakage":
             rep = audit_leakage(args.work_dir)
             _print_json(rep)
@@ -77,6 +102,9 @@ def main(argv: list[str] | None = None) -> int:
                     sift_bin=args.sift_bin,
                     sift_python=args.sift_python,
                     models_dir=args.models_dir,
+                    lock_path=args.lock_file,
+                    wait_lock=not args.no_wait_lock,
+                    lock_timeout_s=args.lock_timeout,
                 )
             )
         elif args.cmd == "compare":
@@ -92,13 +120,18 @@ def main(argv: list[str] | None = None) -> int:
                     sift_bin=args.sift_bin,
                     sift_python=args.sift_python,
                     models_dir=args.models_dir,
+                    lock_path=args.lock_file,
+                    wait_lock=not args.no_wait_lock,
+                    lock_timeout_s=args.lock_timeout,
                 )
             )
         elif args.cmd == "inspect-capabilities":
             _print_json({
                 "harness_version": HARNESS_VERSION,
                 "supported_modes": list(SUPPORTED_MODES),
-                "category_counts": {k: {"dev": v[0], "holdout": v[1], "total": v[0] + v[1]} for k, v in SPLIT_COUNTS.items()},
+                "split_roles": SPLIT_ROLES,
+                "generalization_disclaimer": GENERALIZATION_DISCLAIMER,
+                "category_counts": {k: {"dev": v[0], "validation": v[1], "frozen_eval": v[2], "total": sum(v)} for k, v in SPLIT_COUNTS.items()},
                 "unsupported_capabilities": UNSUPPORTED_CAPABILITIES,
                 "subjective_dimensions": SUBJECTIVE_DIMENSIONS,
             })

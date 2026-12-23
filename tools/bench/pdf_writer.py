@@ -39,8 +39,22 @@ def _assemble_pdf(objects: list[bytes]) -> bytes:
     return bytes(out)
 
 
-def _text_stream_bytes(lines: Sequence[str], font_size: int = 12, start_y: int = 740, leading: int = 18) -> bytes:
-    cmds = [b"BT", f"/F1 {font_size} Tf".encode("ascii"), f"50 {start_y} Td".encode("ascii"), f"{leading} TL".encode("ascii")]
+ALLOWED_TYPE1_FONTS = ("Helvetica", "Times-Roman", "Courier")
+
+
+def _text_stream_bytes(
+    lines: Sequence[str],
+    font_size: int = 12,
+    margin_x: int = 50,
+    start_y: int = 740,
+    leading: int = 18,
+) -> bytes:
+    cmds = [
+        b"BT",
+        f"/F1 {font_size} Tf".encode("ascii"),
+        f"{margin_x} {start_y} Td".encode("ascii"),
+        f"{leading} TL".encode("ascii"),
+    ]
     for i, line in enumerate(lines):
         prefix = b"" if i == 0 else b"T* "
         cmds.append(prefix + b"(" + _escape_pdf_text(line) + b") Tj")
@@ -48,15 +62,32 @@ def _text_stream_bytes(lines: Sequence[str], font_size: int = 12, start_y: int =
     return b"\n".join(cmds) + b"\n"
 
 
-def write_text_pdf(path: Path, pages: Sequence[Sequence[str]], font_size: int = 12) -> None:
-    """Write a multi-page searchable PDF using built-in Type1 Helvetica."""
+def _font_object(base_font: str) -> bytes:
+    if base_font not in ALLOWED_TYPE1_FONTS:
+        raise ValueError(f"Unsupported PDF Type1 font: {base_font}")
+    return f"<< /Type /Font /Subtype /Type1 /BaseFont /{base_font} >>".encode("ascii")
+
+
+def write_text_pdf(
+    path: Path,
+    pages: Sequence[Sequence[str]],
+    font_size: int = 12,
+    *,
+    base_font: str = "Helvetica",
+    page_size: tuple[int, int] = (612, 792),
+    margin_x: int = 50,
+    start_y: int = 740,
+    leading: int = 18,
+) -> None:
+    """Write a multi-page searchable PDF using built-in Type1 Helvetica, Times-Roman, or Courier."""
     if not pages:
         raise ValueError("PDF requires at least one page")
-    # Objects: 1=Catalog, 2=Pages, 3=Helvetica font, then pairs (content, page).
-    objects: list[bytes] = [b"", b"", b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    pw, ph = page_size
+    # Objects: 1=Catalog, 2=Pages, 3=Type1 font, then pairs (content, page).
+    objects: list[bytes] = [b"", b"", _font_object(base_font)]
     page_ids: list[int] = []
     for lines in pages:
-        stream = _text_stream_bytes(lines, font_size=font_size)
+        stream = _text_stream_bytes(lines, font_size=font_size, margin_x=margin_x, start_y=start_y, leading=leading)
         c_id = len(objects) + 1
         objects.append(
             f"<< /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"endstream"
@@ -65,7 +96,7 @@ def write_text_pdf(path: Path, pages: Sequence[Sequence[str]], font_size: int = 
         page_ids.append(p_id)
         objects.append(
             (
-                f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {pw} {ph}] "
                 f"/Resources << /Font << /F1 3 0 R >> >> /Contents {c_id} 0 R >>"
             ).encode("ascii")
         )
@@ -81,11 +112,13 @@ def write_scanned_pdf(
     images: Sequence[Image.Image],
     cover_lines: Sequence[str] | None = None,
     jpeg_quality: int = 88,
+    *,
+    base_font: str = "Helvetica",
 ) -> None:
     """Write a PDF containing JPEG image pages (for OCR testing) plus optional text cover page."""
     if not images:
         raise ValueError("Scanned PDF requires at least one image")
-    objects: list[bytes] = [b"", b"", b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    objects: list[bytes] = [b"", b"", _font_object(base_font)]
     page_ids: list[int] = []
     if cover_lines:
         stream = _text_stream_bytes(cover_lines, font_size=13)

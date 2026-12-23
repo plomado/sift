@@ -1,4 +1,4 @@
-"""Self-tests for the reusable 250-file Sift benchmark harness (format validity, isolation, leakage, loop, compare)."""
+"""Self-tests for the v2.0.0 350-file Sift benchmark harness (3-way splits, freeze lock, leakage, lock contention, isolation)."""
 
 from __future__ import annotations
 
@@ -20,10 +20,15 @@ from PIL import Image
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
-from tools.bench import HARNESS_VERSION, guard_work_dir, write_private_json
+from tools.bench import (
+    BenchmarkLockContentionError,
+    HARNESS_VERSION,
+    guard_work_dir,
+    write_private_json,
+)
 from tools.bench.compare import compare_runs
-from tools.bench.corpus import audit_leakage, generate_corpus
-from tools.bench.runner import _compute_unexpected_failures, _score_visual_prompts
+from tools.bench.corpus import SPLITS, audit_leakage, generate_corpus
+from tools.bench.runner import _compute_unexpected_failures, _score_visual_prompts, run_benchmark
 
 
 def _run_cli(args: list[str], env: dict[str, str]) -> dict:
@@ -50,6 +55,26 @@ def _assert_no_content_leak(stdout_text: str, gt_files: list[dict]) -> None:
         assert tok not in stdout_text, f"content token leaked to stdout: {tok}"
 
 
+def _spawn_lock_holder(lock_file: Path, hold_seconds: float) -> subprocess.Popen:
+    code = (
+        "import fcntl, os, sys, time\n"
+        "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\n"
+        "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+        "print('LOCKED', flush=True)\n"
+        "time.sleep(float(sys.argv[2]))\n"
+        "fcntl.flock(fd, fcntl.LOCK_UN)\n"
+        "os.close(fd)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code, str(lock_file), str(hold_seconds)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdout is not None and proc.stdout.readline().strip() == "LOCKED"
+    return proc
+
+
 def main() -> None:
     # 1. guard_work_dir refuses repo checkout and /Volumes/share.
     for bad in (REPO, REPO / "tmp_bad", Path("/Volumes/share"), Path("/Volumes/share/.sift-catalog")):
@@ -60,12 +85,15 @@ def main() -> None:
         else:
             raise AssertionError(f"guard_work_dir failed to reject {bad}")
 
-    env = os.environ.copy()
-    with tempfile.TemporaryDirectory(prefix="sift-bench-test-") as td:
+    with tempfile.TemporaryDirectory(prefix="sift-bench-v2-test-") as td:
+        td_path = Path(td)
+        lock_file = td_path / "bench_test.lock"
+        env = dict(os.environ, SIFT_BENCH_LOCK=str(lock_file))
+
         # 1b. guard_work_dir rejects symlink paths.
-        real_target = Path(td) / "real_target"
+        real_target = td_path / "real_target"
         real_target.mkdir()
-        sym_path = Path(td) / "sym_work"
+        sym_path = td_path / "sym_work"
         sym_path.symlink_to(real_target)
         try:
             guard_work_dir(sym_path)
@@ -74,23 +102,45 @@ def main() -> None:
         else:
             raise AssertionError("guard_work_dir failed to reject symlink")
 
-        work = Path(td) / "bench_work"
+        work = td_path / "bench_work"
 
-        # 2. Generate 250 distinct files and verify leakage audit + 0600 manifests.
-        gen = generate_corpus(work, holdout_salt="unit-test-salt-2026")
-        assert gen["ok"] is True
+        # 2. Generate 350 distinct files across dev (175), validation (75), frozen_eval (100).
+        gen = generate_corpus(
+            work,
+            validation_salt="unit-val-salt-2026",
+            eval_salt="unit-eval-salt-2026",
+        )
+        assert gen["ok"] is True and gen["harness_version"] == HARNESS_VERSION
+        assert gen["frozen_eval_preserved"] is False
         aud = audit_leakage(work)
-        assert aud["passed"] is True and aud["dev_count"] == 175 and aud["holdout_count"] == 75
-        assert aud["unique_sha256_total"] == 250 and aud["hash_mismatches"] == 0
-        assert "decoy_phrases" in aud["overlaps"]
-        assert all(v == 0 for v in aud["overlaps"].values()), aud
-        for mf in ("provenance.json", "ground_truth_dev.json", "ground_truth_holdout.json"):
+        assert aud["passed"] is True
+        assert aud["dev_count"] == 175 and aud["validation_count"] == 75 and aud["frozen_eval_count"] == 100
+        assert aud["unique_sha256_total"] == 350
+        assert aud["hash_mismatches"] == 0 and aud["symlinks_found"] == 0
+        assert aud["frozen_eval_lock_valid"] is True
+        assert all(v == 0 for v in aud["overlaps"].values()), aud["overlaps"]
+        # Validation honestly reports shared templates with dev.
+        assert aud["validation_shared_with_dev"]["layout_family"] > 0
+        assert aud["validation_shared_with_dev"]["scenario_family"] > 0
+        assert aud["validation_shared_with_dev"]["boilerplate_signature"] > 0
+        for mf in (
+            "provenance.json",
+            "ground_truth_dev.json",
+            "ground_truth_validation.json",
+            "ground_truth_frozen_eval.json",
+            "frozen_eval_lock.json",
+        ):
             assert ((work / mf).stat().st_mode & 0o777) == 0o600
 
-        # 3. Validate non-corrupt sample formats across every category.
-        dev_gt = json.loads((work / "ground_truth_dev.json").read_text(encoding="utf-8"))
-        hld_gt = json.loads((work / "ground_truth_holdout.json").read_text(encoding="utf-8"))
-        for sp, gt in (("dev", dev_gt), ("holdout", hld_gt)):
+        # 2b. Freeze-lock protection: overwrite regenerates dev/validation while preserving frozen_eval identically.
+        orig_lock_sha = aud["frozen_eval_lock_sha256"]
+        gen2 = generate_corpus(work, validation_salt="unit-val-salt-2026-b", overwrite=True)
+        assert gen2["ok"] is True and gen2["frozen_eval_preserved"] is True
+        assert gen2["leakage_audit"]["frozen_eval_lock_sha256"] == orig_lock_sha
+
+        # 2c. Validate non-corrupt sample formats across all 3 splits.
+        gts = {sp: json.loads((work / f"ground_truth_{sp}.json").read_text(encoding="utf-8")) for sp in SPLITS}
+        for sp, gt in gts.items():
             cdir = work / "corpus" / sp
             assert len(gt["size_desc_1m_top5"]) == 5
             for rec in gt["files"]:
@@ -121,13 +171,28 @@ def main() -> None:
                     msg = message_from_bytes(p.read_bytes())
                     assert msg["From"] and msg["Subject"]
 
-        # 4. Run dev sha-only and holdout staged-sha-only; verify zero content leak to stdout.
+        # 3. Legacy --split holdout is rejected cleanly.
+        bad_sp = subprocess.run(
+            [sys.executable, str(REPO / "tools" / "benchmark.py"), "run", "--work-dir", str(work), "--split", "holdout", "--mode", "sha-only"],
+            text=True, capture_output=True, env=env, check=False,
+        )
+        assert bad_sp.returncode != 0
+        try:
+            run_benchmark(work, split="holdout", mode="sha-only", lock_path=lock_file)
+        except ValueError as exc:
+            assert "validation" in str(exc) and "frozen_eval" in str(exc)
+        else:
+            raise AssertionError("run_benchmark failed to reject legacy holdout split")
+
+        # 4. Run dev sha-only, validation staged-sha-only, and frozen_eval sha-only; verify zero content leak.
         r_dev = _run_cli(["run", "--work-dir", str(work), "--split", "dev", "--mode", "sha-only", "--label", "t-dev"], env)
-        _assert_no_content_leak(json.dumps(r_dev), dev_gt["files"])
+        _assert_no_content_leak(json.dumps(r_dev), gts["dev"]["files"])
         assert r_dev["originals_unchanged"] is True
+        assert r_dev["timing_coordination"]["lock_coordinated"] is True
+        assert "generalization_disclaimer" in r_dev
         d_mode = r_dev["splits"]["dev"]["modes"]["sha-only"]
-        assert d_mode["integrity_ok"] is True
-        assert d_mode["zero_segments_and_attrs"] is True
+        assert r_dev["splits"]["dev"]["split_role"] == "development"
+        assert d_mode["integrity_ok"] is True and d_mode["zero_segments_and_attrs"] is True
         assert d_mode["coverage"]["sha_only_indexed_rate"]["rate"] == 1.0
         assert d_mode["coverage"]["media_classification_rate"]["rate"] == 1.0
         assert d_mode["coverage"]["size_desc_1m_top5_exact"] is True
@@ -137,40 +202,74 @@ def main() -> None:
         assert r_dev["subjective_dimensions"]["usefulness_ranking"]["status"] == "unscored_subjective"
         assert r_dev["subjective_dimensions"]["usefulness_ranking"]["score"] is None
 
-        r_hld = _run_cli(["run", "--work-dir", str(work), "--split", "holdout", "--mode", "staged-sha-only", "--label", "t-hld"], env)
-        _assert_no_content_leak(json.dumps(r_hld), hld_gt["files"])
-        assert r_hld["originals_unchanged"] is True
-        h_mode = r_hld["splits"]["holdout"]["modes"]["staged-sha-only"]
-        assert h_mode["sidecars_clean"] is True and h_mode["in_db_logs_verified"] is True
-        assert h_mode["coverage"]["size_desc_1m_top5_exact"] is True
+        r_val = _run_cli(["run", "--work-dir", str(work), "--split", "validation", "--mode", "staged-sha-only", "--label", "t-val"], env)
+        _assert_no_content_leak(json.dumps(r_val), gts["validation"]["files"])
+        assert r_val["splits"]["validation"]["split_role"] == "validation_same_template"
+        assert r_val["splits"]["validation"]["modes"]["staged-sha-only"]["sidecars_clean"] is True
+        assert r_val["splits"]["validation"]["modes"]["staged-sha-only"]["in_db_logs_verified"] is True
 
-        # 5. Loop determinism + compare deltas + 0o600 artifact checks.
-        lp = _run_cli(["loop", "--work-dir", str(work), "--split", "dev", "--mode", "sha-only", "--iterations", "2", "--label", "t-loop"], env)
+        r_ev = _run_cli(["run", "--work-dir", str(work), "--split", "frozen_eval", "--mode", "sha-only", "--label", "t-ev"], env)
+        _assert_no_content_leak(json.dumps(r_ev), gts["frozen_eval"]["files"])
+        assert r_ev["splits"]["frozen_eval"]["split_role"] == "frozen_evaluation_disjoint_templates"
+        assert r_ev["frozen_eval_lock_sha256"] == orig_lock_sha
+        assert r_ev["splits"]["frozen_eval"]["modes"]["sha-only"]["coverage"]["sha_only_indexed_rate"]["rate"] == 1.0
+        assert r_ev["splits"]["frozen_eval"]["modes"]["sha-only"]["coverage"]["size_desc_1m_top5_exact"] is True
+
+        # 5. Cross-process timing lock contention: fail-fast and wait modes.
+        holder = _spawn_lock_holder(lock_file, hold_seconds=2.5)
+        try:
+            try:
+                run_benchmark(work, split="dev", mode="sha-only", lock_path=lock_file, wait_lock=False)
+            except BenchmarkLockContentionError:
+                pass
+            else:
+                raise AssertionError("Expected BenchmarkLockContentionError with wait_lock=False")
+            busy_cli = subprocess.run(
+                [sys.executable, str(REPO / "tools" / "benchmark.py"), "run", "--work-dir", str(work), "--split", "dev", "--mode", "sha-only", "--no-wait-lock"],
+                text=True, capture_output=True, env=env, check=False,
+            )
+            assert busy_cli.returncode != 0 and "BenchmarkLockContentionError" in busy_cli.stderr
+        finally:
+            holder.terminate()
+            holder.wait(timeout=5)
+
+        holder2 = _spawn_lock_holder(lock_file, hold_seconds=0.45)
+        try:
+            r_wait = _run_cli(["run", "--work-dir", str(work), "--split", "dev", "--mode", "sha-only", "--lock-timeout", "5", "--label", "t-wait"], env)
+            assert r_wait["timing_coordination"]["lock_wait_ms"] >= 200.0, r_wait["timing_coordination"]
+        finally:
+            holder2.wait(timeout=5)
+
+        # 6. Loop determinism + compare deltas + 0o600 artifact checks.
+        lp = _run_cli(["loop", "--work-dir", str(work), "--split", "validation", "--mode", "sha-only", "--iterations", "2", "--label", "t-loop"], env)
         assert lp["accuracy_deterministic"] is True and lp["originals_unchanged_all"] is True
+        assert lp["timing_coordination"]["lock_coordinated"] is True
         assert len(lp["run_ids"]) == 2
         cmp_rep = _run_cli(["compare", "--work-dir", str(work), "--baseline", lp["run_ids"][0], "--candidate", lp["run_ids"][1]], env)
         non_speed = {k: v for k, v in cmp_rep["deltas"].items() if ".speed." not in k}
         assert non_speed and all(v["status"] == "unchanged" for v in non_speed.values()), non_speed
         for art in (
             work / "history.jsonl",
+            lock_file,
             Path(r_dev["artifacts"]["summary"]),
             Path(r_dev["artifacts"]["details"]["dev"]),
-            Path(r_hld["artifacts"]["details"]["holdout"]),
+            Path(r_val["artifacts"]["details"]["validation"]),
+            Path(r_ev["artifacts"]["details"]["frozen_eval"]),
             Path(lp["loop_report_path"]),
             Path(cmp_rep["comparison_path"]),
         ):
             assert art.is_file() and (art.stat().st_mode & 0o777) == 0o600, f"bad mode on {art}"
         assert Path(r_dev["artifacts"]["details"]["dev"]).name == "dev_detail_local.json"
-        assert Path(r_hld["artifacts"]["details"]["holdout"]).name == "holdout_private.json"
+        assert Path(r_val["artifacts"]["details"]["validation"]).name == "validation_detail_local.json"
+        assert Path(r_ev["artifacts"]["details"]["frozen_eval"]).name == "frozen_eval_private.json"
 
-        # 6. Incompatible compare fails non-zero (split/mode + models_available + harness_version).
+        # 7. Incompatible compare guards (split/mode + models_available + harness_version + frozen_eval_lock_sha256).
         bad_cmp = subprocess.run(
-            [sys.executable, str(REPO / "tools" / "benchmark.py"), "compare", "--work-dir", str(work), "--baseline", r_dev["run_id"], "--candidate", r_hld["run_id"]],
+            [sys.executable, str(REPO / "tools" / "benchmark.py"), "compare", "--work-dir", str(work), "--baseline", r_dev["run_id"], "--candidate", r_val["run_id"]],
             text=True, capture_output=True, env=env, check=False,
         )
         assert bad_cmp.returncode != 0
 
-        # 6b. Pure unit tests for scoring edge cases & boolean/status comparisons.
         assert _compute_unexpected_failures(total_failed=5, cor_ok=3) == 2
         assert _compute_unexpected_failures(total_failed=3, cor_ok=3) == 0
         assert _compute_unexpected_failures(total_failed=1, cor_ok=2) == 0
@@ -180,76 +279,79 @@ def main() -> None:
             {"file_id": "d_002.jpg", "expect_corrupt": False, "visual_prompt": "a photo of a lighthouse"},
             {"file_id": "d_003.jpg", "expect_corrupt": False, "visual_prompt": "a photo of a bridge"},
         ]
-
-        def mock_call(payload: dict) -> tuple[list[dict], float]:
-            if "lighthouse" in payload["visual"]:
-                return [{"sources": [{"path": "d_001.jpg"}]}, {"sources": [{"path": "d_002.jpg"}]}], 1.5
-            return [{"sources": [{"path": "d_003.jpg"}]}], 1.0
-
         fres: dict[str, dict] = {}
-        vis, vlat = _score_visual_prompts(mock_recs, mock_call, lambda hs: [h["sources"][0]["path"] for h in hs], fres)
+        vis, vlat = _score_visual_prompts(
+            mock_recs,
+            lambda p: ([{"sources": [{"path": "d_001.jpg"}]}, {"sources": [{"path": "d_002.jpg"}]}], 1.5)
+            if "lighthouse" in p["visual"]
+            else ([{"sources": [{"path": "d_003.jpg"}]}], 1.0),
+            lambda hs: [h["sources"][0]["path"] for h in hs],
+            fres,
+        )
         assert vis["status"] == "scored" and vis["top1"]["rate"] == 1.0 and vis["top5"]["rate"] == 1.0 and vis["photo_top5"]["rate"] == 1.0
         assert len(vlat) == 2 and fres["d_002.jpg"]["visual_class_hit_top1"] is True
 
-        # Boolean regression + status change detection + models_available/harness_version guard.
-        syn_base = work / "syn_base.json"
-        syn_cand = work / "syn_cand.json"
-        syn_mm = work / "syn_mm.json"
         base_doc = {
-            "harness_version": HARNESS_VERSION, "run_id": "s1", "split": "dev", "mode": "full", "models_available": True,
-            "splits": {"dev": {"modes": {"full": {"integrity_ok": True, "accuracy": {"visual_retrieval": {"status": "scored"}}}}}},
+            "harness_version": HARNESS_VERSION, "run_id": "s1", "split": "frozen_eval", "mode": "full",
+            "models_available": True, "frozen_eval_lock_sha256": orig_lock_sha,
+            "splits": {"frozen_eval": {"modes": {"full": {"integrity_ok": True, "accuracy": {"visual_retrieval": {"status": "scored"}}}}}},
         }
         cand_doc = {
-            "harness_version": HARNESS_VERSION, "run_id": "s2", "split": "dev", "mode": "full", "models_available": True,
-            "splits": {"dev": {"modes": {"full": {"integrity_ok": False, "accuracy": {"visual_retrieval": {"status": "skipped_no_models"}}}}}},
+            "harness_version": HARNESS_VERSION, "run_id": "s2", "split": "frozen_eval", "mode": "full",
+            "models_available": True, "frozen_eval_lock_sha256": orig_lock_sha,
+            "splits": {"frozen_eval": {"modes": {"full": {"integrity_ok": False, "accuracy": {"visual_retrieval": {"status": "skipped_no_models"}}}}}},
         }
-        mm_doc = dict(base_doc, run_id="s3", models_available=False)
+        syn_base, syn_cand = work / "syn_base.json", work / "syn_cand.json"
         write_private_json(syn_base, base_doc)
         write_private_json(syn_cand, cand_doc)
-        write_private_json(syn_mm, mm_doc)
         scmp = compare_runs(work, str(syn_base), str(syn_cand))
         assert scmp["summary_counts"]["regressed"] == 1 and scmp["summary_counts"]["changed"] == 1
-        assert scmp["deltas"]["dev.modes.full.integrity_ok"]["status"] == "regressed"
-        assert scmp["deltas"]["dev.modes.full.accuracy.visual_retrieval.status"]["status"] == "changed"
-        try:
-            compare_runs(work, str(syn_base), str(syn_mm))
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("compare_runs failed to reject mismatched models_available")
-        ver_doc = dict(base_doc, run_id="s4", harness_version="0.0.0-mismatch")
-        syn_ver = work / "syn_ver.json"
-        write_private_json(syn_ver, ver_doc)
-        try:
-            compare_runs(work, str(syn_base), str(syn_ver))
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("compare_runs failed to reject mismatched harness_version")
 
-        # 6c. audit_leakage catches disk hash mismatch and decoy_phrases overlap.
-        tamper = work / "corpus" / "dev" / dev_gt["files"][0]["file_id"]
+        for field, val in (("models_available", False), ("harness_version", "1.0.0"), ("frozen_eval_lock_sha256", "deadbeef")):
+            mm_path = work / f"syn_mm_{field}.json"
+            write_private_json(mm_path, dict(base_doc, run_id=f"mm_{field}", **{field: val}))
+            try:
+                compare_runs(work, str(syn_base), str(mm_path))
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"compare_runs failed to reject mismatched {field}")
+
+        # 8. audit_leakage catches disk hash mismatch, decoy overlap, and frozen_eval_lock tampering.
+        tamper = work / "corpus" / "dev" / gts["dev"]["files"][0]["file_id"]
         orig_bytes = tamper.read_bytes()
         tamper.write_bytes(orig_bytes + b"X")
         bad_aud = audit_leakage(work)
         tamper.write_bytes(orig_bytes)
         assert bad_aud["passed"] is False and bad_aud["hash_mismatches"] == 1
 
-        hld_gt_path = work / "ground_truth_holdout.json"
-        orig_hld_text = hld_gt_path.read_text(encoding="utf-8")
-        dev_decoy = next(ph for r in dev_gt["files"] for ph in r.get("decoy_phrases", []))
-        tampered_hld = json.loads(orig_hld_text)
-        tampered_hld["files"][0]["decoy_phrases"] = [dev_decoy]
-        write_private_json(hld_gt_path, tampered_hld)
+        val_gt_path = work / "ground_truth_validation.json"
+        orig_val_text = val_gt_path.read_text(encoding="utf-8")
+        dev_decoy = next(ph for r in gts["dev"]["files"] for ph in r.get("decoy_phrases", []))
+        tampered_val = json.loads(orig_val_text)
+        tampered_val["files"][0]["decoy_phrases"] = [dev_decoy]
+        write_private_json(val_gt_path, tampered_val)
         try:
             decoy_aud = audit_leakage(work)
         finally:
-            write_private_json(hld_gt_path, json.loads(orig_hld_text))
-        assert decoy_aud["passed"] is False and decoy_aud["overlaps"]["decoy_phrases"] == 1
+            write_private_json(val_gt_path, json.loads(orig_val_text))
+        assert decoy_aud["passed"] is False and decoy_aud["overlaps"]["decoy_phrases_all_pairs"] == 1
 
-        # 7. inspect-capabilities works without touching corpus.
+        lock_path = work / "frozen_eval_lock.json"
+        orig_lock_text = lock_path.read_text(encoding="utf-8")
+        tampered_lock = json.loads(orig_lock_text)
+        tampered_lock["corpus_tree_sha256"] = "0" * 64
+        write_private_json(lock_path, tampered_lock)
+        try:
+            lock_aud = audit_leakage(work)
+        finally:
+            write_private_json(lock_path, json.loads(orig_lock_text))
+        assert lock_aud["passed"] is False and lock_aud["frozen_eval_lock_valid"] is False
+
+        # 9. inspect-capabilities reports 3-way counts, roles, and generalization disclaimer.
         caps = _run_cli(["inspect-capabilities"], env)
-        assert "unsupported_capabilities" in caps and "subjective_dimensions" in caps
+        assert "split_roles" in caps and "generalization_disclaimer" in caps
+        assert sum(v["total"] for v in caps["category_counts"].values()) == 350
 
     print("Passed tests/bench_harness.py")
 
