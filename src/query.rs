@@ -712,7 +712,7 @@ fn asset_attributes_value(c: &Connection, hash: &str) -> Result<Value> {
             );
             all.insert(
                 "native_text".into(),
-                json!({"status": "populated", "extractor": "extract-2"}),
+                json!({"status": "populated", "extractor": "extract-3"}),
             );
             if p.split(':').nth(1) == Some("true") {
                 populated.push(json!("ocr"));
@@ -1167,7 +1167,7 @@ fn select(
         }
         let snippet: String = r.get(11)?;
         if !snippet.is_empty() {
-            ev.push(json!({"field":"text","method":r.get::<_,String>(8)?,"version":"extract-2","excerpt":snippet.chars().take(750).collect::<String>()}));
+            ev.push(json!({"field":"text","method":r.get::<_,String>(8)?,"version":"extract-3","excerpt":snippet.chars().take(750).collect::<String>()}));
         }
         ev.push(json!({"method":"metadata","field":"locator","version":"1","value":loc}));
         let data = json!({"hit_id":hit,"asset_id":hash,"segment_id":hit,"media":r.get::<_,String>(1)?,"sources":paths,

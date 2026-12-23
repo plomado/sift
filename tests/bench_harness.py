@@ -1,4 +1,4 @@
-"""Self-tests for the v2.0.0 350-file Sift benchmark harness (3-way splits, freeze lock, leakage, lock contention, isolation)."""
+"""Self-tests for the v2.1.0 350-file Sift benchmark harness (3-way splits, freeze lock, leakage, lock contention, isolation)."""
 
 from __future__ import annotations
 

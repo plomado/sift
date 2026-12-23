@@ -1170,7 +1170,7 @@ fn record_na_attrs(
     let detail = format!("not applicable to {subtype}");
     for attr in na_attrs {
         let extractor = match attr.as_str() {
-            "native_text" => "extract-2",
+            "native_text" => "extract-3",
             "ocr" => "tesseract-eng-1",
             "visual_embed" => "clip-vit-base-patch32-int8-6b7c523-pre1",
             _ => "metadata-1",
@@ -1768,7 +1768,7 @@ pub fn index(
         "sha-only".to_string()
     } else {
         format!(
-            "extract-2:{}:{}:{}",
+            "extract-3:{}:{}:{}",
             plan.global.contains("ocr") || plan.scoped.values().any(|s| s.contains("ocr")),
             plan.global.contains("visual_embed")
                 || plan.scoped.values().any(|s| s.contains("visual_embed")),
@@ -2137,7 +2137,7 @@ pub fn index(
         }
         let eff_policy = if needs_extract {
             format!(
-                "extract-2:{}:{}:{}",
+                "extract-3:{}:{}:{}",
                 eff_attrs.contains("ocr"),
                 eff_attrs.contains("visual_embed"),
                 opts.stride_ms
@@ -2166,7 +2166,7 @@ pub fn index(
                 if !existing_settled.contains(attr) {
                     tx.execute(
                         "INSERT INTO asset_attributes(hash,attribute,status,extractor,updated_at,detail)
-                         VALUES(?,?,'failed','extract-2',?,?)
+                         VALUES(?,?,'failed','extract-3',?,?)
                          ON CONFLICT(hash,attribute) DO UPDATE SET
                          status='failed',updated_at=excluded.updated_at,detail=excluded.detail",
                         params![hash, attr, now, err_msg],

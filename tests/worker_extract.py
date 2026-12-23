@@ -314,6 +314,87 @@ def main() -> None:
         tr = extract(tar_p, "archive", ocr=False, embed=False, stride=5000, native_text=True)
         check("tar_readonly_inventory", "archive" in tr["parts"][0]["kinds"] and "TARMEM7.txt" in tr["parts"][0]["text"])
 
+        # Verifier R1 regression tests:
+        # 1. Strictly read-only .mbox (0o444) with 2 messages (never rb+).
+        import os as _os
+        mbox_p = td_path / "thread.mbox"
+        mbox_p.write_bytes(
+            b"From sender1@example.invalid Tue Dec 22 12:00:00 2026\n"
+            b"From: a@example.invalid\nSubject: First MBOXONE9\nDate: Tue, 22 Dec 2026 12:00:00 +0000\n\n"
+            b"Body one MBOXBODY1\n\n"
+            b"From sender2@example.invalid Tue Dec 22 13:00:00 2026\n"
+            b"From: b@example.invalid\nSubject: Second MBOXTWO9\nDate: Tue, 22 Dec 2026 13:00:00 +0000\n\n"
+            b"Body two MBOXBODY2\n"
+        )
+        _os.chmod(mbox_p, 0o444)
+        mb_res = extract(mbox_p, "email", ocr=False, embed=False, stride=5000, native_text=True)
+        check("mbox_readonly_2msgs", len(mb_res["parts"]) == 2 and "MBOXONE9" in mb_res["parts"][0]["text"] and "MBOXTWO9" in mb_res["parts"][1]["text"], f"n={len(mb_res['parts'])}")
+
+        # 2. Inline non-text email part (image/png) without filename skips decoding cleanly.
+        inl_p = td_path / "inline_bin.eml"
+        inl_p.write_bytes(
+            b"From: a@example.invalid\nSubject: Inline IMG\nMIME-Version: 1.0\n"
+            b"Content-Type: multipart/mixed; boundary=\"MB\"\n\n"
+            b"--MB\nContent-Type: text/plain\n\nKeep INLINETEXT9\n"
+            b"--MB\nContent-Type: image/png\nContent-Transfer-Encoding: base64\n\n"
+            b"iVBORw0KGgo=\n--MB--\n"
+        )
+        inl_res = extract(inl_p, "email", ocr=False, embed=False, stride=5000, native_text=True)
+        check("email_skips_inline_nontext", "INLINETEXT9" in inl_res["parts"][0]["text"])
+
+        # 3. UTF-16 XML XXE/DTD refused (encoding-independent Expat guard).
+        xxe16_p = td_path / "xxe16.xml"
+        xxe16_p.write_bytes('<?xml version="1.0" encoding="utf-16"?><!DOCTYPE x [<!ENTITY foo "bar">]><x>&foo;</x>'.encode("utf-16"))
+        try:
+            extract(xxe16_p, "document", ocr=False, embed=False, stride=5000, native_text=True)
+            check("xml_utf16_xxe_rejected", False, "did not raise xml_unsafe")
+        except ValueError as exc:
+            check("xml_utf16_xxe_rejected", str(exc) == "xml_unsafe", f"exc={exc}")
+
+        # 4. XML elem.tail preserved & HTML <title> not duplicated.
+        tail_p = td_path / "tail.xml"
+        tail_p.write_text("<root><a/>TAILTOK9</root>", encoding="utf-8")
+        tail_r = extract(tail_p, "document", ocr=False, embed=False, stride=5000, native_text=True)
+        check("xml_tail_preserved", "TAILTOK9" in tail_r["parts"][0]["text"])
+        check("html_title_not_duplicated", htxt.count("HTMTITLE7") == 1, f"count={htxt.count('HTMTITLE7')}")
+
+        # 5. XLSX numeric worksheet order (sheet2 before sheet10) + bounded member reader.
+        xlsx_num = td_path / "num.xlsx"
+        with _zf.ZipFile(xlsx_num, "w") as zfh:
+            zfh.writestr("xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="S1" sheetId="1"/><sheet name="S2" sheetId="2"/><sheet name="S10" sheetId="10"/></sheets></workbook>')
+            zfh.writestr("xl/worksheets/sheet10.xml", '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c t="inlineStr"><is><t>LAST10</t></is></c></row></sheetData></worksheet>')
+            zfh.writestr("xl/worksheets/sheet2.xml", '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c t="inlineStr"><is><t>FIRST2</t></is></c></row></sheetData></worksheet>')
+            zfh.writestr("xl/worksheets/sheet1.xml", '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c t="inlineStr"><is><t>ZERO1</t></is></c></row></sheetData></worksheet>')
+        xn_r = extract(xlsx_num, "document", ocr=False, embed=False, stride=5000, native_text=True)
+        xn_txt = xn_r["parts"][0]["text"]
+        check("xlsx_numeric_sheet_order", xn_txt.find("ZERO1") < xn_txt.find("FIRST2") < xn_txt.find("LAST10"), f"txt={xn_txt!r}")
+
+        _read_zip_member_bounded = w["_read_zip_member_bounded"]
+        bomb_p = td_path / "cap.zip"
+        with _zf.ZipFile(bomb_p, "w", compression=_zf.ZIP_DEFLATED) as zfh:
+            zfh.writestr("big.xml", b"A" * 100000)
+        with _zf.ZipFile(bomb_p, "r") as zfh:
+            try:
+                _read_zip_member_bounded(zfh, "big.xml", max_member_bytes=4096)
+                check("zip_member_bounded_cap", False, "did not raise zip_limit")
+            except ValueError as exc:
+                check("zip_member_bounded_cap", str(exc) == "zip_limit", f"exc={exc}")
+
+        # 6. .tgz streaming archive inventory with symlink counted and never extracted.
+        tgz_p = td_path / "safe.tgz"
+        with _tf.open(tgz_p, "w:gz") as tfh:
+            b2 = b"tgzdata"
+            ti1 = _tf.TarInfo("dir/TGZMEM7.txt")
+            ti1.size = len(b2)
+            tfh.addfile(ti1, _io.BytesIO(b2))
+            ti2 = _tf.TarInfo("dir/link_out")
+            ti2.type = _tf.SYMTYPE
+            ti2.linkname = "/etc/passwd"
+            tfh.addfile(ti2)
+        tgz_r = extract(tgz_p, "archive", ocr=False, embed=False, stride=5000, native_text=True)
+        tgz_meta = [e["value"] for e in tgz_r["parts"][0]["evidence"] if e["field"] == "archive_meta"]
+        check("tgz_streaming_symlink_counted", "TGZMEM7.txt" in tgz_r["parts"][0]["text"] and tgz_meta and tgz_meta[0]["symlink_members"] == 1 and not (td_path / "dir" / "link_out").exists(), f"meta={tgz_meta}")
+
         # Loop ledger checks (0o600, non-content, outside Git).
         work = td_path / "ledger_work"
         rec = record_loop(

@@ -1,4 +1,4 @@
-"""Deterministic, 3-way (dev / validation / frozen_eval) 350-file Sift benchmark corpus generator (v2.0.0)."""
+"""Deterministic, 3-way (dev / validation / frozen_eval) 350-file Sift benchmark corpus generator (v2.1.0)."""
 
 from __future__ import annotations
 

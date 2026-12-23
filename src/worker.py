@@ -464,7 +464,8 @@ def _strip_html(raw_html):
                 return
             if self._in_title:
                 self.title_parts.append(txt)
-            self.chunks.append(txt)
+            else:
+                self.chunks.append(txt)
 
     parser = _TextExtractor()
     parser.feed(raw_html)
@@ -474,10 +475,44 @@ def _strip_html(raw_html):
 
 def _xml_safe_parse(raw_bytes):
     import xml.etree.ElementTree as ET
+    from xml.parsers import expat
 
-    if re.search(rb"<!\s*(?:entity|doctype)\b", raw_bytes, re.I):
+    parser = expat.ParserCreate()
+    parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+
+    def _reject(*_args):
         raise ValueError("xml_unsafe")
-    return ET.fromstring(raw_bytes)
+
+    parser.StartDoctypeDeclHandler = _reject
+    parser.EntityDeclHandler = _reject
+    parser.UnparsedEntityDeclHandler = _reject
+    parser.NotationDeclHandler = _reject
+
+    builder = ET.TreeBuilder()
+    parser.StartElementHandler = builder.start
+    parser.EndElementHandler = builder.end
+    parser.CharacterDataHandler = builder.data
+    parser.Parse(raw_bytes, True)
+    return builder.close()
+
+
+def _read_zip_member_bounded(zf, name, max_member_bytes=16_000_000, budget=None):
+    chunks = []
+    read_total = 0
+    with zf.open(name, "r") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            read_total += len(chunk)
+            if read_total > max_member_bytes:
+                raise ValueError("zip_limit")
+            if budget is not None:
+                budget[0] += len(chunk)
+                if budget[0] > 64_000_000:
+                    raise ValueError("zip_limit")
+            chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _strip_ns(tag):
@@ -540,6 +575,8 @@ def _extract_email_message(msg):
             payload = part.get_payload(decode=True) or b""
             attachments.append((str(fname or "unnamed"), ctype, len(payload)))
             continue
+        if ctype not in ("text/plain", "text/html"):
+            continue
         try:
             body_text = part.get_content()
         except Exception:  # noqa: BLE001 - fall back to decoded bytes
@@ -550,7 +587,8 @@ def _extract_email_message(msg):
         if ctype == "text/plain":
             plain_parts.append(body_text)
         elif ctype == "text/html":
-            html_parts.append(_strip_html(body_text)[1])
+            title_t, vis_t = _strip_html(body_text)
+            html_parts.append(f"{title_t}\n{vis_t}".strip() if title_t else vis_t)
 
     body = "\n".join(plain_parts).strip() or "\n".join(html_parts).strip()
     lines = list(headers)
@@ -577,32 +615,46 @@ def _extract_email(path, native_text):
         return None, [segment(dict(type="document"), "", "metadata")]
     ext = path.suffix.lower()
     if ext == ".mbox":
-        import mailbox
-
         if path.stat().st_size > 32_000_000:
             raise ValueError("text_limit")
-        mb = mailbox.mbox(str(path), create=False)
+        # Strictly read-only open (never mailbox.mbox which tries 'rb+' first).
+        with open(path, "rb") as fh:
+            raw_mbox = fh.read(32_000_001)
+        if len(raw_mbox) > 32_000_000:
+            raise ValueError("text_limit")
         parts = []
         captured = None
         total_chars = 0
-        try:
-            for idx, msg in enumerate(mb):
-                if idx >= 500:
-                    break
-                parsed = BytesParser(policy=policy.default).parsebytes(bytes(msg))
-                cap, txt, emeta = _extract_email_message(parsed)
-                if captured is None and cap:
-                    captured = cap
-                if total_chars + len(txt) > 480000:
-                    break
-                total_chars += len(txt)
-                parts.append(
-                    _make_typed_segment(
-                        dict(type="document"), txt, "email", "email_meta", emeta
-                    )
+        msg_count = 0
+        chunk_lines = []
+
+        def _flush(lines_buf):
+            nonlocal captured, total_chars, msg_count
+            if not lines_buf or msg_count >= 500 or total_chars >= 480000:
+                return
+            msg_count += 1
+            parsed = BytesParser(policy=policy.default).parsebytes(b"".join(lines_buf))
+            cap, txt, emeta = _extract_email_message(parsed)
+            if captured is None and cap:
+                captured = cap
+            if total_chars + len(txt) > 480000:
+                return
+            total_chars += len(txt)
+            parts.append(
+                _make_typed_segment(
+                    dict(type="document"), txt, "email", "email_meta", emeta
                 )
-        finally:
-            mb.close()
+            )
+
+        for raw_line in raw_mbox.splitlines(keepends=True):
+            if raw_line.startswith(b"From "):
+                _flush(chunk_lines)
+                chunk_lines = []
+                if msg_count >= 500 or total_chars >= 480000:
+                    break
+                continue
+            chunk_lines.append(raw_line)
+        _flush(chunk_lines)
         return captured, parts or [segment(dict(type="document"), "", "metadata")]
 
     if path.stat().st_size > 16_000_000:
@@ -623,29 +675,40 @@ def _extract_structured(path):
             infos = zf.infolist()
             if len(infos) > 500 or sum(x.file_size for x in infos) > 64_000_000:
                 raise ValueError("zip_limit")
+            budget = [0]
             names = set(zf.namelist())
             sheet_titles = []
             if "xl/workbook.xml" in names:
-                wb_root = _xml_safe_parse(zf.read("xl/workbook.xml"))
+                wb_root = _xml_safe_parse(
+                    _read_zip_member_bounded(zf, "xl/workbook.xml", budget=budget)
+                )
                 for elem in wb_root.iter():
                     if _strip_ns(elem.tag) == "sheet":
                         sheet_titles.append(elem.attrib.get("name", "Sheet"))
             shared = []
             if "xl/sharedStrings.xml" in names:
-                ss_root = _xml_safe_parse(zf.read("xl/sharedStrings.xml"))
+                ss_root = _xml_safe_parse(
+                    _read_zip_member_bounded(zf, "xl/sharedStrings.xml", budget=budget)
+                )
                 for si in ss_root.iter():
                     if _strip_ns(si.tag) == "si":
                         shared.append(
                             "".join(t.text or "" for t in si.iter() if _strip_ns(t.tag) == "t")
                         )
+
+            def _sheet_key(n):
+                m = re.search(r"sheet(\d+)\.xml$", n)
+                return (int(m.group(1)) if m else 10**9, n)
+
             ws_names = sorted(
-                n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
+                (n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")),
+                key=_sheet_key,
             )
             out_lines = []
             for idx, ws in enumerate(ws_names):
                 title = sheet_titles[idx] if idx < len(sheet_titles) else ws
                 out_lines.append(f"Sheet: {title}")
-                ws_root = _xml_safe_parse(zf.read(ws))
+                ws_root = _xml_safe_parse(_read_zip_member_bounded(zf, ws, budget=budget))
                 for row in ws_root.iter():
                     if _strip_ns(row.tag) != "row":
                         continue
@@ -689,6 +752,9 @@ def _extract_structured(path):
             txt = (elem.text or "").strip()
             if attrs or txt:
                 lines.append(f"{tag} {attrs} {txt}".strip())
+            tail = (elem.tail or "").strip()
+            if tail:
+                lines.append(tail)
         return _make_typed_segment(
             dict(type="document"),
             "\n".join(lines),
@@ -706,11 +772,14 @@ def _extract_structured(path):
         lines = []
         cols = 0
         row_count = 0
+        csv_total_len = 0
         for row in reader:
             row_count += 1
             cols = max(cols, len(row))
-            if sum(len(x) for x in lines) < 440000:
-                lines.append(" | ".join(row))
+            if csv_total_len < 440000:
+                joined = " | ".join(row)
+                lines.append(joined)
+                csv_total_len += len(joined) + 1
         return _make_typed_segment(
             dict(type="document"),
             "\n".join(lines),
@@ -728,13 +797,20 @@ def _extract_structured(path):
             cur, prefix, depth = stack.pop()
             if depth > 16:
                 continue
+            rem = max(0, 440000 - total_len)
             if isinstance(cur, dict):
-                for k, v in reversed(list(cur.items())):
-                    kp = f"{prefix}.{k}" if prefix else str(k)
-                    stack.append((v, kp, depth + 1))
+                cap = max(0, rem - len(stack))
+                if cap:
+                    items = list(cur.items())[:cap]
+                    for k, v in reversed(items):
+                        kp = f"{prefix}.{k}" if prefix else str(k)
+                        stack.append((v, kp, depth + 1))
             elif isinstance(cur, list):
-                for i, v in reversed(list(enumerate(cur))):
-                    stack.append((v, f"{prefix}[{i}]", depth + 1))
+                cap = max(0, rem - len(stack))
+                if cap:
+                    items = list(enumerate(cur))[:cap]
+                    for i, v in reversed(items):
+                        stack.append((v, f"{prefix}[{i}]", depth + 1))
             elif cur is not None:
                 ln = f"{prefix}: {cur}" if prefix else str(cur)
                 lines.append(ln)
@@ -793,10 +869,28 @@ def _extract_archive(path, native_text):
                     lines.append(f"{name} ({info.file_size} bytes)")
         fmt = "zip"
     else:
+        import gzip
         import tarfile
 
-        with tarfile.open(str(path), mode="r:*") as tf:
-            for member in tf.getmembers():
+        class _BoundedReader:
+            def __init__(self, stream, limit):
+                self._s = stream
+                self._limit = limit
+                self._n = 0
+
+            def read(self, size=-1):
+                data = self._s.read(size)
+                self._n += len(data)
+                if self._n > self._limit:
+                    raise ValueError("archive_limit")
+                return data
+
+        def _scan_tar(tf):
+            nonlocal member_count, total_bytes, nested_dirs, unsafe_paths, symlink_members
+            while True:
+                member = tf.next()
+                if member is None:
+                    break
                 member_count += 1
                 if member_count > 10000:
                     raise ValueError("archive_limit")
@@ -810,6 +904,17 @@ def _extract_archive(path, native_text):
                     symlink_members += 1
                 if len(lines) < 5000:
                     lines.append(f"{name} ({member.size} bytes)")
+
+        is_gz = ext == ".tgz" or str(path).lower().endswith(".tar.gz")
+        if is_gz:
+            with open(path, "rb") as raw_fh:
+                with gzip.GzipFile(fileobj=raw_fh, mode="rb") as gz_fh:
+                    bounded = _BoundedReader(gz_fh, 256_000_000)
+                    with tarfile.open(fileobj=bounded, mode="r|") as tf:
+                        _scan_tar(tf)
+        else:
+            with tarfile.open(str(path), mode="r:") as tf:
+                _scan_tar(tf)
         fmt = "tar"
 
     meta_val = {

@@ -261,6 +261,11 @@
               "receipt",
               "invoice",
               "legal",
+              "email",
+              "spreadsheet",
+              "structured",
+              "webpage",
+              "archive",
               "unknown"
             ]
           },

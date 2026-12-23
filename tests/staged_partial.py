@@ -536,7 +536,7 @@ def main():
         r_enr = run_sift(binary, ["--home", str(sha_home), "index", "--source", "sha", "--root", str(sha_src), "--file", str(exif_jpg), "--attributes", "metadata"], env=env)
         assert r_enr.returncode == 0, r_enr.stderr
         row_enr = conn_sha.execute("SELECT policy, captured, lat, lon FROM assets WHERE hash=?", (exif_sha,)).fetchone()
-        assert row_enr[0].startswith("extract-2:") and row_enr[1] and row_enr[2] is not None and row_enr[3] is not None, row_enr
+        assert row_enr[0].startswith("extract-3:") and row_enr[1] and row_enr[2] is not None and row_enr[3] is not None, row_enr
         r_nodown = run_sift(binary, ["--home", str(sha_home), "index", "--source", "sha", "--root", str(sha_src), "--file", str(exif_jpg), "--attributes", "none", "--verify"], env=sha_env)
         assert r_nodown.returncode == 0, r_nodown.stderr
         nodown_run = json.loads(r_nodown.stdout)["run_id"]
