@@ -483,9 +483,12 @@ pub fn peek_read_db_dir(
     if !manifest_path.exists() || home.join(LOCK_FILE).exists() {
         return None;
     }
-    let work_dir = resolve_work_dir(home, explicit_work_dir, None).ok()?;
+    let (remote_sha, _) = verify_staged_manifest(home).ok()?;
+    let work_dir = resolve_work_dir_inner(home, explicit_work_dir, None, false).ok()?;
     let cache_dir = work_dir.join("read-cache");
-    cache_dir.join(DB_FILE).is_file().then_some(cache_dir)
+    let cache_db = cache_dir.join(DB_FILE);
+    let cache_sha = fs::read_to_string(cache_dir.join("base.sha256")).ok()?;
+    (cache_db.is_file() && cache_sha.trim() == remote_sha).then_some(cache_dir)
 }
 
 pub fn resolve_read_db_dir(
