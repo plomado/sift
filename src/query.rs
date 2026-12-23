@@ -1045,7 +1045,7 @@ fn asset_attributes_value(c: &Connection, hash: &str) -> Result<Value> {
             );
             all.insert(
                 "native_text".into(),
-                json!({"status": "populated", "extractor": "extract-3", "plugin_id": "native_text", "plugin_version": plugin::PLUGIN_NATIVE_TEXT_VER}),
+                json!({"status": "populated", "extractor": "extract-3", "plugin_id": "native_text", "plugin_version": "native_text/3.0.0"}),
             );
             if p.split(':').nth(1) == Some("true") {
                 populated.push(json!("ocr"));
@@ -2999,7 +2999,7 @@ fn select(
         let seg_plugin_ver = if raw_pver.is_empty() {
             match seg_plugin_id.as_str() {
                 "ocr" => "ocr/1.0.0".to_string(),
-                "native_text" => plugin::PLUGIN_NATIVE_TEXT_VER.to_string(),
+                "native_text" => "native_text/3.0.0".to_string(),
                 _ => plugin::PLUGIN_METADATA_VER.to_string(),
             }
         } else {

@@ -389,7 +389,7 @@ pub fn legacy_extractor_to_plugin(extractor: &str, attribute: &str) -> (String, 
     let version = match extractor {
         "metadata-1" => PLUGIN_METADATA_VER.to_string(),
         "extract-2" => "native_text/2.0.0".to_string(),
-        "extract-3" => PLUGIN_NATIVE_TEXT_VER.to_string(),
+        "extract-3" => "native_text/3.0.0".to_string(),
         "tesseract-eng-1" => "ocr/1.0.0".to_string(),
         "clip-vit-base-patch32-int8-6b7c523-pre1" => PLUGIN_VISUAL_EMBED_VER.to_string(),
         other if other.contains('/') => other.to_string(),
@@ -714,6 +714,10 @@ mod tests {
         assert_eq!(
             reg.active_version("native_text"),
             Some(PLUGIN_NATIVE_TEXT_VER)
+        );
+        assert_eq!(
+            legacy_extractor_to_plugin("extract-3", "native_text"),
+            ("native_text".to_string(), "native_text/3.0.0".to_string())
         );
         assert_eq!(reg.active_version("ocr"), Some(PLUGIN_OCR_VER));
         assert_eq!(
