@@ -37,7 +37,7 @@ sift --home <STATE> index --source <ALIAS> --root <DIR> --attributes none
 sift --home <STATE> index --source <ALIAS> --root <DIR> --plugins photo:visual_embed,pdf:ocr,txt:native_text
 
 # Partial size-ordered batch (unscanned files remain current)
-sift --home <STATE> index --source <ALIAS> --root <DIR> [--subdir <D>...] [--exclude <X>...] --min-size 1M --sort size-desc --max-files 5 --attributes none --dry-run
+sift --home <STATE> index --source <ALIAS> --root <DIR> [--subdir <D>...] [--exclude <X>...] --min-size 1M --sort size-desc --max-files 5 --attributes none --dry-run [--human]
 
 # Specific files (enriches existing SHAs)
 sift --home <STATE> index --source <ALIAS> --root <DIR> --file <DIR>/a.jpg --plugins photo:ocr,photo:visual_embed

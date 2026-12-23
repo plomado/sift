@@ -98,7 +98,7 @@
     {
       "name": "plugins",
       "needs_catalog": false,
-      "summary": "List core, optional probationary, and external plugins (with indexed/stale counts when --home is given)",
+      "summary": "List core, optional probationary, and external plugins (with indexed/active/historical stale counts when --home is given)",
       "args": ["--stale", "--human", "--plugin-dir <DIR>"],
       "output": "json by default, text with --human (unless --json)"
     },
@@ -253,15 +253,15 @@
     {
       "name": "nearby",
       "needs_catalog": true,
-      "summary": "Return hits captured within N seconds of an anchor hit",
-      "args": ["<HIT_ID>", "--seconds <1..86400>"],
+      "summary": "Return hits captured within N seconds of an anchor hit (accepts 8+ hex hit_id prefix)",
+      "args": ["<HIT_ID_OR_PREFIX>", "--seconds <1..86400>"],
       "output": "json"
     },
     {
       "name": "similar",
       "needs_catalog": true,
-      "summary": "Find visually similar hits using stored CLIP vectors (no worker startup)",
-      "args": ["<HIT_ID>", "--limit <1..100>", "--media <photo|video|document|email|archive>", "--fields <CSV>"],
+      "summary": "Find visually similar hits using stored CLIP vectors (no worker startup; accepts 8+ hex hit_id prefix)",
+      "args": ["<HIT_ID_OR_PREFIX>", "--limit <1..100>", "--media <photo|video|document|email|archive>", "--fields <CSV>"],
       "output": "json"
     },
     {

@@ -862,42 +862,71 @@ pub fn plugins_with_home(
         let mut entry = serde_json::to_value(spec)?;
         let mut version_counts = serde_json::Map::new();
         let mut stale_assets: i64 = 0;
+        let mut active_stale_assets: i64 = 0;
+        let mut historical_stale_assets: i64 = 0;
         let mut indexed_assets: i64 = 0;
         if let Some(conn) = c {
             if has_table(conn, "asset_attributes") {
+                let has_obs = has_table(conn, "observations");
                 let has_plugin_cols = conn
                     .prepare("SELECT plugin_id, plugin_version FROM asset_attributes LIMIT 0")
                     .is_ok();
                 if has_plugin_cols {
-                    let mut st = conn.prepare(
-                        "SELECT CASE WHEN plugin_version!='' THEN plugin_version ELSE extractor END, count(*)
+                    let sql = if has_obs {
+                        "SELECT CASE WHEN a.plugin_version!='' THEN a.plugin_version ELSE a.extractor END,
+                                count(*),
+                                COALESCE(SUM(CASE WHEN EXISTS(
+                                    SELECT 1 FROM observations o WHERE o.hash=a.hash AND o.status='current'
+                                ) THEN 1 ELSE 0 END), 0)
+                         FROM asset_attributes a
+                         WHERE (a.plugin_id=?1 OR (a.plugin_id='' AND a.attribute=?1)) AND a.status='populated'
+                         GROUP BY 1 ORDER BY 1"
+                    } else {
+                        "SELECT CASE WHEN plugin_version!='' THEN plugin_version ELSE extractor END, count(*), count(*)
                          FROM asset_attributes
                          WHERE (plugin_id=?1 OR (plugin_id='' AND attribute=?1)) AND status='populated'
-                         GROUP BY 1 ORDER BY 1",
-                    )?;
+                         GROUP BY 1 ORDER BY 1"
+                    };
+                    let mut st = conn.prepare(sql)?;
                     let mut rr = st.query([&spec.id])?;
                     while let Some(r) = rr.next()? {
                         let ver: String = r.get(0)?;
                         let cnt: i64 = r.get(1)?;
+                        let active_cnt: i64 = r.get(2)?;
                         indexed_assets += cnt;
                         if ver != spec.version {
                             stale_assets += cnt;
+                            active_stale_assets += active_cnt;
+                            historical_stale_assets += cnt - active_cnt;
                         }
                         version_counts.insert(ver, json!(cnt));
                     }
                 } else {
-                    let mut st = conn.prepare(
-                        "SELECT extractor, count(*) FROM asset_attributes
-                         WHERE attribute=?1 AND status='populated' GROUP BY 1 ORDER BY 1",
-                    )?;
+                    let sql = if has_obs {
+                        "SELECT a.extractor,
+                                count(*),
+                                COALESCE(SUM(CASE WHEN EXISTS(
+                                    SELECT 1 FROM observations o WHERE o.hash=a.hash AND o.status='current'
+                                ) THEN 1 ELSE 0 END), 0)
+                         FROM asset_attributes a
+                         WHERE a.attribute=?1 AND a.status='populated'
+                         GROUP BY 1 ORDER BY 1"
+                    } else {
+                        "SELECT extractor, count(*), count(*) FROM asset_attributes
+                         WHERE attribute=?1 AND status='populated' GROUP BY 1 ORDER BY 1"
+                    };
+                    let mut st = conn.prepare(sql)?;
                     let mut rr = st.query([&spec.id])?;
                     while let Some(r) = rr.next()? {
                         let ext: String = r.get(0)?;
                         let cnt: i64 = r.get(1)?;
+                        let active_cnt: i64 = r.get(2)?;
                         let (_, ver) = plugin::legacy_extractor_to_plugin(&ext, &spec.id);
                         indexed_assets += cnt;
                         if ver != spec.version {
                             stale_assets += cnt;
+                            active_stale_assets += active_cnt;
+                            historical_stale_assets += cnt - active_cnt;
                         }
                         version_counts
                             .entry(ver)
@@ -913,6 +942,8 @@ pub fn plugins_with_home(
         if c.is_some() {
             entry["indexed_assets"] = json!(indexed_assets);
             entry["stale_assets"] = json!(stale_assets);
+            entry["active_stale_assets"] = json!(active_stale_assets);
+            entry["historical_stale_assets"] = json!(historical_stale_assets);
             entry["indexed_by_version"] = Value::Object(version_counts);
         }
         list_out.push(entry);
@@ -1088,7 +1119,10 @@ pub fn resolve_hit_id(c: &Connection, raw: &str) -> Result<String> {
     let key = raw.trim();
     ensure!(!key.is_empty() && !key.contains('\0'), "invalid hit_id");
     let lower = key.to_ascii_lowercase();
-    if (8..=63).contains(&lower.len()) && lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if (8..=64).contains(&lower.len()) && lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if lower.len() == 64 {
+            return Ok(lower);
+        }
         let mut st =
             c.prepare("SELECT hit FROM segments WHERE hit LIKE ?1 ORDER BY hit LIMIT 2")?;
         let pat = format!("{lower}%");
@@ -1447,11 +1481,21 @@ fn month_name_to_num(w: &str) -> Option<(u32, &'static [&'static str])> {
 }
 
 fn parse_day_1_31(w: &str) -> Option<(u32, Vec<String>)> {
-    let k = trim_edge_punct(w).to_ascii_lowercase();
-    if k.len() <= 2 && !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()) {
-        let d = k.parse::<u32>().ok()?;
+    let k = trim_edge_punct(w)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let num_part = ["st", "nd", "rd", "th"]
+        .iter()
+        .find_map(|suf| k.strip_suffix(suf))
+        .filter(|stem| !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or(k.as_str());
+    if num_part.len() <= 2 && !num_part.is_empty() && num_part.bytes().all(|b| b.is_ascii_digit()) {
+        let d = num_part.parse::<u32>().ok()?;
         if (1..=31).contains(&d) {
-            let mut forms = vec![d.to_string()];
+            let mut forms = vec![quote_fts(&d.to_string())];
+            if d < 10 {
+                forms.push(quote_fts(&format!("{d:02}")));
+            }
             if let Some((tw, ow)) = num_to_words(d) {
                 if let Some(o) = ow {
                     forms.push(format!("({} + {})", quote_fts(&tw), quote_fts(&o)));
@@ -1459,25 +1503,30 @@ fn parse_day_1_31(w: &str) -> Option<(u32, Vec<String>)> {
                     forms.push(quote_fts(&tw));
                 }
             }
-            let day_expr = {
-                let mut parts = vec![quote_fts(&forms[0])];
-                parts.extend(forms[1..].iter().cloned());
-                format!("({})", parts.join(" OR "))
-            };
-            return Some((d, vec![day_expr]));
+            return Some((d, vec![format!("({})", forms.join(" OR "))]));
         }
     }
     if let Some(d) = word_to_0_19(&k) {
         if (1..=19).contains(&d) {
-            return Some((
-                d,
-                vec![format!(
-                    "({} OR {})",
-                    quote_fts(&k),
-                    quote_fts(&d.to_string())
-                )],
-            ));
+            let mut forms = vec![quote_fts(&k), quote_fts(&d.to_string())];
+            if d < 10 {
+                forms.push(quote_fts(&format!("{d:02}")));
+            }
+            return Some((d, vec![format!("({})", forms.join(" OR "))]));
         }
+    }
+    if let Some(&(_, d)) = TENS_WORDS
+        .iter()
+        .find(|&&(word, val)| word == k && (val == 20 || val == 30))
+    {
+        return Some((
+            d,
+            vec![format!(
+                "({} OR {})",
+                quote_fts(&k),
+                quote_fts(&d.to_string())
+            )],
+        ));
     }
     None
 }
@@ -1907,11 +1956,11 @@ pub fn format_hits_human(res: &Value) -> String {
                 ));
                 let short_hit: String = h["hit_id"]
                     .as_str()
-                    .map(|s| strip_control(&s.chars().take(8).collect::<String>()))
+                    .map(|s| strip_control(s).chars().take(8).collect::<String>())
                     .unwrap_or_default();
                 let short_sha: String = h["asset_id"]
                     .as_str()
-                    .map(|s| strip_control(&s.chars().take(8).collect::<String>()))
+                    .map(|s| strip_control(s).chars().take(8).collect::<String>())
                     .unwrap_or_default();
                 let id_tag = if !short_hit.is_empty() && !short_sha.is_empty() {
                     format!("  [hit:{short_hit} sha:{short_sha}]")
@@ -1921,7 +1970,7 @@ pub fn format_hits_human(res: &Value) -> String {
                 if let Some(why) = h["match_reason"].as_str() {
                     lines.push(format!("    why: {}{id_tag}", strip_control(why)));
                 } else if !id_tag.is_empty() {
-                    lines.push(format!("    id:{}", id_tag.trim_start()));
+                    lines.push(format!("    id: {}", id_tag.trim_start()));
                 }
                 let snip = h["matched_excerpt"]
                     .as_str()
@@ -2039,6 +2088,9 @@ pub fn format_plugins_human(res: &Value) -> String {
         return lines.join("\n") + "\n";
     }
     let mut total_stale: i64 = 0;
+    let mut total_active_stale: i64 = 0;
+    let mut total_hist_stale: i64 = 0;
+    let mut stale_plugin_count: usize = 0;
     for p in arr {
         let id = strip_control(p["id"].as_str().unwrap_or("?"));
         let raw_ver = p["version"].as_str().unwrap_or("?");
@@ -2055,7 +2107,25 @@ pub fn format_plugins_human(res: &Value) -> String {
             p.get("stale_assets").and_then(Value::as_i64),
         ) {
             (Some(idx), Some(st)) => {
+                let active_st = p
+                    .get("active_stale_assets")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(st);
+                let hist_st = p
+                    .get("historical_stale_assets")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
                 total_stale += st;
+                total_active_stale += active_st;
+                total_hist_stale += hist_st;
+                if active_st > 0 {
+                    stale_plugin_count += 1;
+                }
+                let hist_note = if hist_st > 0 {
+                    format!(" [incl. {hist_st} historical/lost]")
+                } else {
+                    String::new()
+                };
                 let mut stored_note = String::new();
                 if st > 0 {
                     if let Some(by_ver) = p["indexed_by_version"].as_object() {
@@ -2071,7 +2141,7 @@ pub fn format_plugins_human(res: &Value) -> String {
                         }
                     }
                 }
-                format!("  indexed={idx} stale={st}{stored_note}")
+                format!("  indexed={idx} stale={st}{hist_note}{stored_note}")
             }
             _ => String::new(),
         };
@@ -2079,26 +2149,45 @@ pub fn format_plugins_human(res: &Value) -> String {
             "- {id:<18} {ver:<32} [{kind}/{status}/{enabled}]{extra}"
         ));
     }
-    if total_stale > 0 {
+    if total_active_stale > 0 {
         let home_arg = res["catalog_home"]
             .as_str()
             .map(posix_quote)
             .unwrap_or_else(|| "<STATE>".to_string());
-        let need_ocr = arr
-            .iter()
-            .any(|p| p["id"] == "ocr" && p["stale_assets"].as_i64().unwrap_or(0) > 0);
-        let need_embed = arr
-            .iter()
-            .any(|p| p["id"] == "visual_embed" && p["stale_assets"].as_i64().unwrap_or(0) > 0);
-        let need_ext = arr
-            .iter()
-            .any(|p| p["kind"] == "external" && p["stale_assets"].as_i64().unwrap_or(0) > 0);
+        let need_ocr = arr.iter().any(|p| {
+            p["id"] == "ocr"
+                && p["active_stale_assets"]
+                    .as_i64()
+                    .or_else(|| p["stale_assets"].as_i64())
+                    .unwrap_or(0)
+                    > 0
+        });
+        let need_embed = arr.iter().any(|p| {
+            p["id"] == "visual_embed"
+                && p["active_stale_assets"]
+                    .as_i64()
+                    .or_else(|| p["stale_assets"].as_i64())
+                    .unwrap_or(0)
+                    > 0
+        });
+        let need_ext = arr.iter().any(|p| {
+            p["kind"] == "external"
+                && p["active_stale_assets"]
+                    .as_i64()
+                    .or_else(|| p["stale_assets"].as_i64())
+                    .unwrap_or(0)
+                    > 0
+        });
         let stale_opt_in: Vec<String> = arr
             .iter()
             .filter(|p| {
                 p["kind"] == "external"
                     && p["enabled_by_default"].as_bool() != Some(true)
-                    && p["stale_assets"].as_i64().unwrap_or(0) > 0
+                    && p["active_stale_assets"]
+                        .as_i64()
+                        .or_else(|| p["stale_assets"].as_i64())
+                        .unwrap_or(0)
+                        > 0
             })
             .filter_map(|p| p["id"].as_str().map(strip_control))
             .collect();
@@ -2107,7 +2196,11 @@ pub fn format_plugins_human(res: &Value) -> String {
             .filter(|p| {
                 p["kind"] == "external"
                     && p["enabled_by_default"].as_bool() == Some(true)
-                    && p["stale_assets"].as_i64().unwrap_or(0) > 0
+                    && p["active_stale_assets"]
+                        .as_i64()
+                        .or_else(|| p["stale_assets"].as_i64())
+                        .unwrap_or(0)
+                        > 0
             })
             .filter_map(|p| p["id"].as_str().map(strip_control))
             .collect();
@@ -2145,9 +2238,14 @@ pub fn format_plugins_human(res: &Value) -> String {
                 idx_flags.push_str(" --embed");
             }
         }
+        let target_label = if stale_plugin_count > 1 {
+            format!("{total_active_stale} active stale plugin record(s)")
+        } else {
+            format!("{total_active_stale} active stale asset(s)")
+        };
         if let Some(srcs) = res["sources"].as_array().filter(|s| !s.is_empty()) {
             lines.push(format!(
-                "\nNext: re-run to upgrade only the {total_stale} stale asset(s):"
+                "\nNext: re-run to upgrade only the {target_label}:"
             ));
             for s in srcs {
                 let alias = posix_quote(s["alias"].as_str().unwrap_or("<ALIAS>"));
@@ -2158,9 +2256,18 @@ pub fn format_plugins_human(res: &Value) -> String {
             }
         } else {
             lines.push(format!(
-                "\nNext: re-run `sift --home {home_arg}{extra_flags} index --source <ALIAS> --root <DIR>{idx_flags}` to upgrade only the {total_stale} stale asset(s)."
+                "\nNext: re-run `sift --home {home_arg}{extra_flags} index --source <ALIAS> --root <DIR>{idx_flags}` to upgrade only the {target_label}."
             ));
         }
+        if total_hist_stale > 0 {
+            lines.push(format!(
+                "Note: {total_hist_stale} stale record(s) belong to historical/lost assets and will not be re-run by index."
+            ));
+        }
+    } else if total_stale > 0 {
+        lines.push(format!(
+            "\nNote: all {total_stale} stale record(s) belong to historical/lost assets and will not be re-run by index."
+        ));
     }
     if let Some(refused) = res["refused_unproven"].as_array() {
         let names: Vec<&str> = refused.iter().filter_map(Value::as_str).collect();
@@ -2335,7 +2442,13 @@ pub fn format_index_human(res: &Value) -> String {
     let elapsed_ms = res["elapsed_ms"].as_u64().unwrap_or(0);
     let dry = res["dry_run"].as_bool() == Some(true);
     let header = if dry {
-        format!("Dry run: {indexed} would index · {unchanged} unchanged · {dup} duplicate · {failed} failed ({elapsed_ms} ms)")
+        let selected = res["selected_count"]
+            .as_u64()
+            .or_else(|| c["supported"].as_u64())
+            .unwrap_or(0);
+        let deferred = c["deferred"].as_u64().unwrap_or(0);
+        let excluded = c["excluded"].as_u64().unwrap_or(0);
+        format!("Dry run: {selected} selected · {deferred} deferred · {excluded} excluded ({elapsed_ms} ms)")
     } else {
         format!("Indexed: {indexed} processed · {upgraded} upgraded · {unchanged} unchanged · {dup} duplicate · {failed} failed ({elapsed_ms} ms)")
     };
@@ -2402,6 +2515,9 @@ pub fn format_why_human(res: &Value) -> String {
         "  asset_id: {}",
         strip_control(hit["asset_id"].as_str().unwrap_or(""))
     ));
+    if let Some(why) = hit["match_reason"].as_str() {
+        lines.push(format!("  why:      {}", strip_control(why)));
+    }
     if let Some(ev) = hit["evidence"].as_array() {
         lines.push("Evidence:".to_string());
         for e in ev {
@@ -3058,7 +3174,7 @@ mod tests {
         assert_eq!(
             build_fts_query("october 8"),
             (
-                "(((\"oct\" OR \"october\") AND (\"8\" OR \"eight\")) OR (\"10\" + \"08\") OR (\"10\" + \"8\"))".to_string(),
+                "(((\"oct\" OR \"october\") AND (\"8\" OR \"08\" OR \"eight\")) OR (\"10\" + \"08\") OR (\"10\" + \"8\"))".to_string(),
                 Some("october 8".to_string())
             )
         );
@@ -3179,6 +3295,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(resolve_hit_id(&c, "CAFEBABE").unwrap(), h3);
+        assert_eq!(resolve_hit_id(&c, &h3.to_ascii_uppercase()).unwrap(), h3);
         assert!(resolve_hit_id(&c, "deadbeef")
             .unwrap_err()
             .to_string()
@@ -3187,5 +3304,30 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("not_found"));
+        assert!(resolve_hit_id(&c, "")
+            .unwrap_err()
+            .to_string()
+            .contains("invalid"));
+        assert!(resolve_hit_id(&c, "cafe\0babe")
+            .unwrap_err()
+            .to_string()
+            .contains("invalid"));
+        assert_eq!(resolve_hit_id(&c, "cafe").unwrap(), "cafe");
+        assert_eq!(resolve_hit_id(&c, "not-hex!").unwrap(), "not-hex!");
+        // Natural month+day edge cases
+        assert_eq!(build_fts_query("october 08").0, build_fts_query("oct 8").0);
+        assert_eq!(build_fts_query("oct 8.").0, build_fts_query("oct 8").0);
+        assert_eq!(build_fts_query("october 8th").0, build_fts_query("oct 8").0);
+        assert!(build_fts_query("october eight")
+            .0
+            .contains("\"10\" + \"08\""));
+        assert!(build_fts_query("october twenty")
+            .0
+            .contains("\"10\" + \"20\""));
+        assert!(build_fts_query("sept. 8").0.contains("\"09\" + \"08\""));
+        assert!(build_fts_query("jan 1").0.contains("\"01\" + \"01\""));
+        assert!(build_fts_query("dec 31").0.contains("\"12\" + \"31\""));
+        assert!(!build_fts_query("october 00").0.contains("\"10\" + \"00\""));
+        assert!(!build_fts_query("october 32").0.contains("\"10\" + \"32\""));
     }
 }

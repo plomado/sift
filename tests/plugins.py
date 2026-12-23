@@ -610,31 +610,54 @@ def main() -> None:
             )
             os.chmod(ep, 0o700)
 
+        rc, q5_dry_h, _ = _run(
+            [sift_bin, "--home", str(q5_home), "--plugin-dir", str(q5_pdir), "index", "--source", "q5", "--root", str(q5_src), "--dry-run", "--human"],
+            env=no_models_env,
+        )
+        assert rc == 0 and q5_dry_h.startswith("Dry run: 4 selected") and "0 would index" not in q5_dry_h, q5_dry_h
         rc, q5_idx_h, q5_idx_e = _run(
             [sift_bin, "--home", str(q5_home), "--plugin-dir", str(q5_pdir), "index", "--source", "q5", "--root", str(q5_src), "--plugins", "metadata,native_text,def_tag,opt_tag", "--human"],
             env=no_models_env,
         )
         assert rc == 0 and q5_idx_h.startswith("Indexed:") and "plugins run:" in q5_idx_h, f"bad index --human: {q5_idx_h} {q5_idx_e}"
+        rc, q5_idx_ov, _ = _run(
+            [sift_bin, "--home", str(q5_home), "--json", "--plugin-dir", str(q5_pdir), "index", "--source", "q5", "--root", str(q5_src), "--plugins", "metadata,native_text,def_tag,opt_tag", "--human"],
+            env=no_models_env,
+        )
+        assert rc == 0 and json.loads(q5_idx_ov)["counts"]["unchanged"] == 4, q5_idx_ov
 
-        # Natural month+day matches numeric 10/08/2025; quoted '"oct 8"' stays literal; standalone "may" does not expand to 05/.
-        for qtxt in ("october 8", "oct 8"):
+        # Natural month+day matches numeric 10/08/2025 & 05/03/2025; quoted '"oct 8"' stays literal; standalone "may" does not expand to 05/.
+        for qtxt in ("october 8", "oct 8", "october 08"):
             rc, q5_dh, _ = _run([sift_bin, "--home", str(q5_home), "search", "--text", qtxt, "--human"], env=no_models_env)
             assert rc == 0 and "auto_receipt.txt" in q5_dh and "flight_note.txt" in q5_dh and "[hit:" in q5_dh and "sha:" in q5_dh, q5_dh
         rc, q5_ql, _ = _run([sift_bin, "--home", str(q5_home), "search", "--text", '"oct 8"', "--human"], env=no_models_env)
         assert rc == 0 and "flight_note.txt" in q5_ql and "auto_receipt.txt" not in q5_ql, q5_ql
         rc, q5_may, _ = _run([sift_bin, "--home", str(q5_home), "search", "--text", "may", "--fields", "id,path"], env=no_models_env)
         assert rc == 0 and {r[1] for r in json.loads(q5_may)["results"]} == {"may_note.txt"}, q5_may
+        rc, q5_may3, _ = _run([sift_bin, "--home", str(q5_home), "search", "--text", "may 3", "--fields", "id,path"], env=no_models_env)
+        assert rc == 0 and {r[1] for r in json.loads(q5_may3)["results"]} == {"numeric_may.txt"}, q5_may3
 
-        # 8-char hit_id prefix works directly on why --human and inspect --human
+        # 8-char hit_id prefix works directly on why --human, inspect --human, nearby, and similar (--json overrides --human)
         hit_match = [ln for ln in q5_dh.splitlines() if "[hit:" in ln][0]
         hit8 = hit_match.split("[hit:", 1)[1].split()[0]
         assert len(hit8) == 8, hit_match
         rc, q5_why_h, _ = _run([sift_bin, "--home", str(q5_home), "why", hit8, "--human"], env=no_models_env)
-        assert rc == 0 and q5_why_h.startswith("Why:") and "Evidence:" in q5_why_h, q5_why_h
+        assert rc == 0 and q5_why_h.startswith("Why:") and "why:" in q5_why_h and "Evidence:" in q5_why_h, q5_why_h
+        rc, q5_why_ov, _ = _run([sift_bin, "--home", str(q5_home), "--json", "why", hit8, "--human"], env=no_models_env)
+        assert rc == 0 and json.loads(q5_why_ov)["hit"]["hit_id"].startswith(hit8), q5_why_ov
         rc, q5_ins_h, _ = _run([sift_bin, "--home", str(q5_home), "inspect", hit8, "--human"], env=no_models_env)
         assert rc == 0 and q5_ins_h.startswith("Hit:") and "Indexed records" in q5_ins_h, q5_ins_h
+        for sub_cmd, sub_args in (("nearby", ["--seconds", "60"]), ("similar", ["--limit", "5"])):
+            rc, sub_out, sub_err = _run([sift_bin, "--home", str(q5_home), sub_cmd, hit8, *sub_args], env=no_models_env)
+            assert "NOT_FOUND" not in sub_err and "NOT_FOUND" not in sub_out, f"prefix rejected on {sub_cmd}: {rc} {sub_out} {sub_err}"
 
-        # Bump both def_tag and opt_tag -> plugins --stale --human includes both in --plugins hint
+        # Delete one file so historical/lost stale count is disclosed, then bump both def_tag and opt_tag
+        (q5_src / "may_note.txt").unlink()
+        rc, _, _ = _run(
+            [sift_bin, "--home", str(q5_home), "--plugin-dir", str(q5_pdir), "index", "--source", "q5", "--root", str(q5_src), "--plugins", "metadata,native_text,def_tag,opt_tag"],
+            env=no_models_env,
+        )
+        assert rc == 0
         for pid in ("def_tag", "opt_tag"):
             ep = q5_pdir / f"{pid}.py"
             ep.write_text(ep.read_text(encoding="utf-8").replace("VER = '1.0.0'", "VER = '2.0.0'"), encoding="utf-8")
@@ -643,6 +666,13 @@ def main() -> None:
             env=no_models_env,
         )
         assert rc == 0 and "--plugins" in q5_st_h and "def_tag" in q5_st_h.split("--plugins", 1)[1] and "opt_tag" in q5_st_h.split("--plugins", 1)[1], q5_st_h
+        assert "[incl. 1 historical/lost]" in q5_st_h and "6 active stale plugin record(s)" in q5_st_h and "2 stale record(s) belong to historical/lost assets" in q5_st_h, q5_st_h
+        rc, q5_st_j, _ = _run(
+            [sift_bin, "--home", str(q5_home), "--plugin-dir", str(q5_pdir), "plugins", "--stale"],
+            env=no_models_env,
+        )
+        st_rows = {p["id"]: p for p in json.loads(q5_st_j)["plugins"]}
+        assert st_rows["def_tag"]["active_stale_assets"] == 3 and st_rows["def_tag"]["historical_stale_assets"] == 1, st_rows
 
         # 10. Originals untouched
         for name, old_sha in orig_hashes.items():

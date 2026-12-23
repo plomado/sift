@@ -12,7 +12,7 @@ DISCOVER (no catalog needed)
   sift capabilities   Check worker/OCR/visual models, attributes, limits
   sift schema         Machine-readable cli.json + errors.json contracts
   sift examples       Copy-paste JSON and batch workflows
-  sift plugins [--stale]   List core, optional probationary & external plugins (+ stale counts with --home)
+  sift plugins [--stale] [--human]   List core, optional probationary & external plugins (+ stale counts with --home)
   sift doctor         Probe Python worker, Tesseract OCR, ONNX models
 
 UNDERSTAND A CATALOG
@@ -24,7 +24,7 @@ UNDERSTAND A CATALOG
 INDEX (explicit folder or --file; safe to resume; partial scans never prune)
   sift --home <STATE> index --source <ALIAS> --root <DIR> --attributes none [--debug]
   sift --home <STATE> index --source <ALIAS> --root <DIR> [--attributes photo:visual_embed,pdf:ocr,txt:native_text]
-  sift --home <STATE> index --source <ALIAS> --root <DIR> [--subdir <DIR>...] [--exclude <NAME_OR_REL>...] --min-size 1M --sort size-desc --max-files 5 --dry-run
+  sift --home <STATE> index --source <ALIAS> --root <DIR> [--subdir <DIR>...] [--exclude <NAME_OR_REL>...] --min-size 1M --sort size-desc --max-files 5 --dry-run [--human]
   sift --home <STATE> index --source <ALIAS> --file <PATH> [--file <PATH>...] [--root <DIR>] --no-prune
   Staged snapshot (single-writer DELETE-mode SQLite, local 0700 work dir, zero WAL/SHM on share):
   sift --home <SHARE_DIR> --storage staged --work-dir <LOCAL_0700> index --source <ALIAS> --root <DIR> --allow-home-in-root --min-size 1M --sort size-desc --max-files 5 --attributes none
@@ -50,7 +50,7 @@ SEARCH (compact output saves tokens)
 INSPECT BY HIT OR SHA & VISUAL REVIEW
   sift --home <STATE> asset <SHA256_OR_PREFIX> [--human]    Attributes + current/historical locations
   sift --home <STATE> inspect <HIT_OR_PREFIX> [--human]     Evidence + locations + attributes + has_vector
-  sift --home <STATE> why <HIT_OR_PREFIX> [--human]         Plain-English match reason, plugin/version, evidence
+  sift --home <STATE> why <HIT_OR_PREFIX> [--human]         Stored match reason, plugin/version, evidence
   sift --home <STATE> similar <HIT_OR_PREFIX> --limit 10    Visual neighbors (no worker startup)
   sift --home <STATE> nearby <HIT_OR_PREFIX> --seconds 60   Adjacent frames or capture times
   sift --home <STATE> contact-sheet --ids ID1,ID2 --out <OUT_PNG> [--cols 6] [--thumb 240]

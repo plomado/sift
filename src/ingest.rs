@@ -2137,6 +2137,8 @@ pub fn index(
         let mut dry_out = json!({
             "dry_run": true,
             "counts": counts,
+            "selected_count": selected_count,
+            "elapsed_ms": start.elapsed().as_millis(),
             "partial": is_partial,
             "sha_only": plan.sha_only,
             "include_all_files": include_all_files,
