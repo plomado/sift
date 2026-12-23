@@ -187,16 +187,16 @@ _STANDALONE_AMOUNT_RE = re.compile(
     re.I,
 )
 _TOTAL_LABEL_EXCLUDE_RE = re.compile(
-    r"\b(sub|sub-total|subtotal|quantity|qty|items?|tax\b|gst\s+summary|excl\w*|discount|change|cash|tendered|tip|gratuity|savings|levy|due)\b",
+    r"\b(sub|sub-total|subtotal|quantity|qty|items?|tax\b|gst\s+summary|excl\w*|discount|change|cash|tendered|tip|gratuity|savings|levy|due\s+date|past\s+due|previous\s+balance\s+due|balance\s+forward)\b",
     re.I,
 )
 _QUAL_CURRENCY_RE = re.compile(r"\b(USD|EUR|GBP|CAD|AUD|MYR|CHF|RM)\b", re.I)
 _TOTAL_SAME_LINE_RE = re.compile(
-    rf"^\s*(?P<label>grand\s+total|rounded\s+total|round\s+total|total\s+after\s+rounding|net\s+total|total\s+amount|total\s+sales|total\s+paid|amount\s+charged|amount\s+paid|balance\s+paid|net\s+payable|card\s+paid|total)\b(?P<qual>.{{0,42}}?)(?:(?<![A-Za-z0-9#.,])(?P<pre>{_CUR_TOK_PAT})\s*|(?<![A-Za-z0-9#.,]))(?P<num>{_MONEY_NUM_PAT})(?!\d)(?:\s*(?P<post>USD|EUR|GBP|CAD|AUD|MYR|CHF|RM))?\s*[\W_]*$",
+    rf"^\s*(?P<label>grand\s+total|rounded\s+total|round\s+total|total\s+after\s+rounding|net\s+total|total\s+amount|total\s+sales|total\s+paid|total\s+due|amount\s+charged|amount\s+paid|amount\s+due|balance\s+paid|balance\s+due|net\s+payable|card\s+paid|total)\b(?P<qual>.{{0,42}}?)(?:(?<![A-Za-z0-9#.,])(?P<pre>{_CUR_TOK_PAT})\s*|(?<![A-Za-z0-9#.,]))(?P<num>{_MONEY_NUM_PAT})(?!\d)(?:\s*(?P<post>USD|EUR|GBP|CAD|AUD|MYR|CHF|RM))?\s*[\W_]*$",
     re.I,
 )
 _TOTAL_LABEL_ONLY_RE = re.compile(
-    r"^\s*(?P<label>grand\s+total|rounded\s+total|round\s+total|total\s+after\s+rounding|net\s+total|total\s+amount|total\s+paid|balance\s+paid|amount\s+charged|amount\s+paid|net\s+payable|total)(?:\s*(?:\([^)]{1,20}\)|incl\.?\s*(?:gst|vat|tax)|after\s+rounding|payable))?\s*[:=-]?\s*$",
+    r"^\s*(?P<label>grand\s+total|rounded\s+total|round\s+total|total\s+after\s+rounding|net\s+total|total\s+amount|total\s+paid|total\s+due|balance\s+paid|balance\s+due|amount\s+charged|amount\s+paid|amount\s+due|net\s+payable|total)(?:\s*(?:\([^)]{1,20}\)|incl\.?\s*(?:gst|vat|tax)|after\s+rounding|payable))?\s*[:=-]?\s*$",
     re.I,
 )
 _RULE_LINE_RE = re.compile(r"^[\s\-_=*~.]{2,}$")
@@ -228,13 +228,15 @@ def _label_rank(label, qualifier=""):
         return 3
     if re.search(r"net\s+total|total\s+amount|total\s+sales|balance\s+paid|amount\s+paid|net\s+payable", both):
         return 2
+    if re.search(r"\b(?:total|amount|balance)\s+due\b", both):
+        return 0
     return 1
 
 
 def total_candidates(text):
     # Require a line-item label and one explicit amount. Never compute missing digits.
     lines = text.splitlines()
-    best = 0
+    best = -1
     results = {}
 
     def record(rank, amount, currency, excerpt):
@@ -321,8 +323,11 @@ def classify(text):
         and bool(re.search(r"(?im)^\s*(?:receipt|check\s*#|store slip)\b", text))
     )
     is_invoice = invoice_heading and invoice_terms and not pos_completed
+    totals_added = False
     if is_invoice:
         rule("invoice", "invoice/statement heading and billing terms")
+        evidence.extend(total_candidates(text))
+        totals_added = True
 
     price = bool(re.search(_MONEY_NUM_PAT, norm))
     fin_line_re = re.compile(
@@ -353,7 +358,8 @@ def classify(text):
     )
     if price and summary and fin_lines >= 2 and not non_receipt and (ticket or transaction or register):
         rule("receipt", "structured purchase lines, monetary amount and POS cues")
-        evidence.extend(total_candidates(text))
+        if not totals_added:
+            evidence.extend(total_candidates(text))
 
     casual_narrative = bool(
         re.search(

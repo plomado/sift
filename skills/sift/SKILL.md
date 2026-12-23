@@ -11,7 +11,7 @@ Sift indexes explicit folders or files read-only and searches offline. Originals
 
 ```bash
 sift guide             # Compact (<1,000 token) manual
-sift plugins [--stale] # List core, probationary & external plugins (+ stale counts with --home)
+sift plugins [--stale] [--human] # List core, probationary & external plugins (+ stale counts)
 sift capabilities      # Probe worker, OCR, models, plugins, limits
 sift schema            # cli.json + errors.json contracts
 sift examples          # Workflow and batch JSONL examples
@@ -56,7 +56,8 @@ sift --home <SHARE_SUBDIR> --work-dir <LOCAL_0700> logs --live --level info --li
 
 ```bash
 sift --home <STATE> search --visual "Christmas tree" --fields id,media,date,score,at_s,path --limit 12
-sift --home <STATE> search --text "meridian december 19" --fields id,media,page,at_s,plugin,path
+sift --home <STATE> search --text "meridian december 19" --human
+sift --home <STATE> search --text "meridian december 19" --fields id,media,jump,match_reason,plugin,path
 sift --home <STATE> search --text "\"exact phrase\"" --plugin dept_tagger --fields id,media,path
 sift --home <STATE> search --text "lease" --include-historical --fields id,media,path
 sift --home <STATE> asset <SHA256_OR_PREFIX>

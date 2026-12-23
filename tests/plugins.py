@@ -160,7 +160,7 @@ def main() -> None:
         if models_dir:
             assert new_vec == orig_vec, "existing CLIP vector must be preserved byte-for-byte across OCR upgrade!"
         ocr_vers = {r[0] for r in con.execute("SELECT plugin_version FROM asset_attributes WHERE attribute='ocr' AND status='populated'")}
-        assert ocr_vers == {"ocr/1.1.0"}, ocr_vers
+        assert ocr_vers == {"ocr/1.2.0"}, ocr_vers
         con.close()
 
         # 5. External process plugin lifecycle: v1.0.0 -> search --plugin -> v2.0.0 selective upgrade
@@ -253,7 +253,7 @@ def main() -> None:
         assert rc == 0, err
         asset_j = json.loads(out)
         assert len(asset_j["plugin_records"]) >= 1
-        assert asset_j["attributes"]["details"]["ocr"]["plugin_version"] == "ocr/1.1.0"
+        assert asset_j["attributes"]["details"]["ocr"]["plugin_version"] == "ocr/1.2.0"
 
         # 7. Security refusals: world-writable, symlink, overlapping source root
         bad_dir = root / "bad_plugins"
@@ -392,7 +392,82 @@ def main() -> None:
         assert v3c.execute("SELECT count(*) FROM plugin_records WHERE hash=? AND plugin_id='ocr' AND plugin_version='ocr/1.0.0'", (photo_sha,)).fetchone()[0] == 1
         v3c.close()
 
-        # 9. Originals untouched
+        # 9. Phase 3 human search UX, receipt TOTAL DUE ranking above CSV, and optional audio_transcript default-off.
+        p3_src = root / "p3_src"
+        p3_home = root / "p3_home"
+        p3_pdir = root / "p3_plugins"
+        for d in (p3_src, p3_home, p3_pdir):
+            d.mkdir(mode=0o700)
+
+        rec_im = Image.new("RGB", (680, 480), (255, 255, 255))
+        rec_dr = ImageDraw.Draw(rec_im)
+        ry = 32
+        for ln in [
+            "ACME HARDWARE SUPPLY",
+            "Subtotal 240.50",
+            "Sales Tax 44.00",
+            "TOTAL DUE USD 284.50",
+            "Thank you for shopping",
+        ]:
+            rec_dr.text((36, ry), ln, fill=(15, 15, 15), font=_font(26))
+            ry += 52
+        rec_im.save(p3_src / "receipt_hardware.png")
+        (p3_src / "budget_q4.csv").write_text(
+            "dept,vendor,amount\nshop,Acme Hardware,284.50\n",
+            encoding="utf-8",
+        )
+
+        # Fake optional audio_transcript provider must stay DISABLED by default even when present in --plugin-dir.
+        at_py = p3_pdir / "audio_tx.py"
+        at_py.write_text(
+            "#!/usr/bin/env python3\nimport json, sys\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == '--manifest':\n"
+            "    print(json.dumps({'id':'audio_transcript','version':'0.1.0-probation','media':['video','document'],'enabled_by_default':False}))\n"
+            "    raise SystemExit(0)\n"
+            "sys.stdin.readline()\n"
+            "print(json.dumps({'ok':{'plugin_id':'audio_transcript','plugin_version':'0.1.0-probation','records':["
+            "{'locator':{'type':'transcript','at_ms':6500,'end_ms':11000},'text':'spoken circuit 14 panel','kinds':['transcript'],'metadata':{'engine':'stub'}}"
+            "]}}))\n",
+            encoding="utf-8",
+        )
+        os.chmod(at_py, 0o700)
+
+        rc, out, err = _run(
+            [sift_bin, "--home", str(p3_home), "--plugin-dir", str(p3_pdir), "index", "--source", "p3", "--root", str(p3_src), "--ocr"],
+            env=no_models_env,
+        )
+        assert rc == 0, f"p3 default index failed: {rc} {out} {err}"
+        assert "audio_transcript" not in json.loads(out)["plugins_run"], out
+
+        # Receipt photo with verified total_candidate USD 284.50 must outrank plain CSV row!
+        rc, out, err = _run(
+            [sift_bin, "--home", str(p3_home), "search", "--text", "acme hardware 284.50", "--fields", "id,media,jump,score,score_type,total_candidate,match_reason,matched_excerpt"],
+            env=no_models_env,
+        )
+        assert rc == 0, err
+        sr_p3 = json.loads(out)
+        assert sr_p3["total"] == 2 and sr_p3["results"][0][2] == "receipt_hardware.png", sr_p3
+        assert sr_p3["results"][0][4] == "text_rank" and sr_p3["results"][0][3] is not None, sr_p3
+        assert sr_p3["results"][0][5] == {"decimal": "284.50", "currency": "USD"}, sr_p3
+        assert "total USD 284.50" in sr_p3["results"][0][6], sr_p3
+        assert "[" in sr_p3["results"][0][7], sr_p3
+
+        # --human formatting on search and plugins
+        rc, hout, herr = _run([sift_bin, "--home", str(p3_home), "search", "--text", "acme hardware 284.50", "--human"], env=no_models_env)
+        assert rc == 0 and "#1  receipt_hardware.png" in hout and "why:" in hout and "total: USD 284.50" in hout, f"bad human search: {hout} {herr}"
+        rc, pout, perr = _run([sift_bin, "--home", str(p3_home), "--plugin-dir", str(p3_pdir), "plugins", "--human"], env=no_models_env)
+        assert rc == 0 and "optional_probationary/opt-in" in pout, f"bad human plugins: {pout} {perr}"
+
+        # Explicit opt-in runs audio_transcript and formats #t=6.5s jump target.
+        rc, out, err = _run(
+            [sift_bin, "--home", str(p3_home), "--plugin-dir", str(p3_pdir), "index", "--source", "p3", "--root", str(p3_src), "--plugins", "metadata,native_text,ocr,audio_transcript"],
+            env=no_models_env,
+        )
+        assert rc == 0 and json.loads(out)["plugins_run"] == {"audio_transcript": 1}, f"opt-in tx failed: {rc} {out} {err}"
+        rc, tx_h, _ = _run([sift_bin, "--home", str(p3_home), "search", "--text", "circuit 14", "--human"], env=no_models_env)
+        assert rc == 0 and "budget_q4.csv#t=6.5s" in tx_h and "audio_transcript/0.1.0-probation" in tx_h, tx_h
+
+        # 10. Originals untouched
         for name, old_sha in orig_hashes.items():
             assert _sha256(src / name) == old_sha, f"original modified: {name}"
 

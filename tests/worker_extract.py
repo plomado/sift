@@ -129,7 +129,10 @@ def main() -> None:
         ("Total $123456789.00", []),
         ("Total ref123456789.00", []),
         ("Total order12.34", []),
-        ("Total Due 100.00", []),
+        ("Total Due 100.00", [("100.00", None)]),
+        ("Due Date 12/19/2026", []),
+        ("Past Due 10.00", []),
+        ("Previous Balance Due 15.00", []),
         ("Total rounding 0.02", []),
     ):
         got = [(e["value"]["decimal"], e["value"]["currency"]) for e in w["total_candidates"](line)]
@@ -137,6 +140,24 @@ def main() -> None:
 
     paid_vs_tot = _totals(w, "Total 42.18\nTotal Paid 50.00\nChange 7.82")
     check("total_paid_does_not_drop_total", Decimal("42.18") in paid_vs_tot, f"got={paid_vs_tot}")
+    due_vs_grand = _totals(w, "Total Due 50.00\nGrand Total 52.00")
+    check("grand_total_beats_total_due", due_vs_grand == [Decimal("52.00")], f"got={due_vs_grand}")
+    due_vs_paid = _totals(w, "Total Due 50.00\nAmount Paid 50.00")
+    check("amount_paid_beats_total_due", due_vs_paid == [Decimal("50.00")], f"got={due_vs_paid}")
+    r_due_only = "ACME HARDWARE SUPPLY\nSubtotal 240.50\nSales Tax 44.00\nTOTAL DUE USD 284.50\nThank you for shopping\n"
+    k_due, e_due = classify(r_due_only)
+    check(
+        "receipt_total_due_usd",
+        "receipt" in k_due and any(ev["field"] == "total_candidate" and ev["value"] == {"decimal": "284.50", "currency": "USD"} for ev in e_due),
+        f"k={k_due} ev={e_due}",
+    )
+    inv_due = "INVOICE #9001\nBill To: Example Corp\nPayment Terms: Net 30\nAmount Due: USD 1,250.00\n"
+    k_inv, e_inv = classify(inv_due)
+    check(
+        "invoice_amount_due_usd",
+        "invoice" in k_inv and any(ev["field"] == "total_candidate" and ev["value"] == {"decimal": "1250.00", "currency": "USD"} for ev in e_inv),
+        f"k={k_inv} ev={e_inv}",
+    )
     syn_legal = classify("MASTER SERVICES AGREEMENT\nSynopsis of Terms\nGoverning law applies and both parties shall indemnify each other.\n")[0]
     check("legal_synopsis_of_terms", "legal" in syn_legal, f"kinds={syn_legal}")
 

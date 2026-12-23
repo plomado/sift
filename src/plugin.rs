@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 pub const PLUGIN_METADATA_VER: &str = "metadata/1.0.0";
 pub const PLUGIN_NATIVE_TEXT_VER: &str = "native_text/3.0.0";
-pub const PLUGIN_OCR_VER: &str = "ocr/1.1.0";
+pub const PLUGIN_OCR_VER: &str = "ocr/1.2.0";
 pub const PLUGIN_VISUAL_EMBED_VER: &str = "visual_embed/1.0.0";
 pub const PLUGIN_AUDIO_TRANSCRIPT_ID: &str = "audio_transcript";
 pub const PLUGIN_AUDIO_TRANSCRIPT_VER: &str = "audio_transcript/0.1.0-probation";

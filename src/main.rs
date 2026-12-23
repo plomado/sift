@@ -32,6 +32,9 @@ struct SearchCli {
     /// Include assets whose observations are historical (moved/replaced/pruned)
     #[arg(long)]
     include_historical: bool,
+    /// Print readable terminal output with jump targets, match reasons, and excerpts
+    #[arg(long)]
+    human: bool,
 }
 
 #[derive(Parser)]
@@ -72,6 +75,9 @@ enum Action {
         /// Report only plugins with stale indexed assets needing selective upgrade
         #[arg(long)]
         stale: bool,
+        /// Print readable plugin status table instead of JSON
+        #[arg(long)]
+        human: bool,
     },
     /// Index one explicit directory. Reuse the same flags to resume.
     Index(ingest::Index),
@@ -789,13 +795,17 @@ fn run() -> Result<(Option<String>, Value, i32)> {
             let reg = plugin::PluginRegistry::load(cli.plugin_dir.as_deref())?;
             return Ok((None, agent::capabilities(&reg), 0));
         }
-        Action::Plugins { stale } if cli.home.is_none() => {
+        Action::Plugins { stale, human } if cli.home.is_none() => {
             ensure!(
                 !stale,
                 "invalid: --stale requires --home to inspect indexed plugin versions"
             );
             let reg = plugin::PluginRegistry::load(cli.plugin_dir.as_deref())?;
-            return Ok((None, query::plugins(None, &reg, false)?, 0));
+            let val = query::plugins(None, &reg, false)?;
+            if human && !cli.json {
+                return Ok((Some(query::format_plugins_human(&val)), Value::Null, 0));
+            }
+            return Ok((None, val, 0));
         }
         Action::Schema => return Ok((None, agent::schema()?, 0)),
         Action::Examples => return Ok((None, agent::examples(), 0)),
@@ -876,8 +886,15 @@ fn run() -> Result<(Option<String>, Value, i32)> {
     let c = open(&read_dir, false)?;
     c.execute_batch("BEGIN")?;
     let mut worker: Option<Worker> = None;
+    let mut human_out: Option<String> = None;
     let value = match cli.command {
-        Action::Plugins { stale } => query::plugins(Some(&c), &registry, stale)?,
+        Action::Plugins { stale, human } => {
+            let v = query::plugins(Some(&c), &registry, stale)?;
+            if human && !cli.json {
+                human_out = Some(query::format_plugins_human(&v));
+            }
+            v
+        }
         Action::Status => query::status(&c)?,
         Action::Stats => agent::stats(&c)?,
         Action::Duplicates => query::duplicates(&c)?,
@@ -910,6 +927,9 @@ fn run() -> Result<(Option<String>, Value, i32)> {
                     res["contact_sheet"] =
                         render_contact_sheet(&c, &ids, sheet_out, 6, 240, &mut worker)?;
                 }
+            }
+            if sc.human && !cli.json {
+                human_out = Some(query::format_hits_human(&res));
             }
             res
         }
@@ -944,6 +964,9 @@ fn run() -> Result<(Option<String>, Value, i32)> {
         }
         _ => unreachable!(),
     };
+    if let Some(text) = human_out {
+        return Ok((Some(text), Value::Null, 0));
+    }
     Ok((None, value, 0))
 }
 fn main() {

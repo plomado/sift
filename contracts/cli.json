@@ -99,7 +99,7 @@
       "name": "plugins",
       "needs_catalog": false,
       "summary": "List core, optional probationary, and external plugins (with indexed/stale counts when --home is given)",
-      "args": ["--stale", "--plugin-dir <DIR>"],
+      "args": ["--stale", "--human", "--plugin-dir <DIR>"],
       "output": "json"
     },
     {
@@ -190,7 +190,8 @@
         "--cursor <TOKEN>",
         "--fields <CSV>",
         "--contact-sheet <OUT_PNG>",
-        "--include-historical"
+        "--include-historical",
+        "--human"
       ],
       "compact_fields": [
         "id",
@@ -201,6 +202,9 @@
         "captured_at",
         "score",
         "score_type",
+        "jump",
+        "match_reason",
+        "matched_excerpt",
         "kinds",
         "path",
         "alias",

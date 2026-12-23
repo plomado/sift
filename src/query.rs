@@ -364,6 +364,9 @@ const VALID_FIELDS: &[&str] = &[
     "captured_at",
     "score",
     "score_type",
+    "jump",
+    "match_reason",
+    "matched_excerpt",
     "kinds",
     "path",
     "alias",
@@ -438,16 +441,29 @@ fn project_hit(hit: &Value, fields: &[String], has_vec: bool) -> Vec<Value> {
                 .map(|s| Value::String(s.chars().take(10).collect()))
                 .unwrap_or(Value::Null),
             "captured_at" => hit["captured_at"].clone(),
-            "score" => visual_ev
-                .and_then(|e| e.get("score"))
-                .or_else(|| gps_ev.and_then(|e| e.get("score")))
+            "score" => hit
+                .get("score")
                 .cloned()
+                .or_else(|| {
+                    visual_ev
+                        .and_then(|e| e.get("score"))
+                        .or_else(|| gps_ev.and_then(|e| e.get("score")))
+                        .cloned()
+                })
                 .unwrap_or(Value::Null),
-            "score_type" => visual_ev
-                .and_then(|e| e.get("score_type"))
-                .or_else(|| gps_ev.and_then(|e| e.get("score_type")))
+            "score_type" => hit
+                .get("score_type")
                 .cloned()
+                .or_else(|| {
+                    visual_ev
+                        .and_then(|e| e.get("score_type"))
+                        .or_else(|| gps_ev.and_then(|e| e.get("score_type")))
+                        .cloned()
+                })
                 .unwrap_or(Value::Null),
+            "jump" => hit.get("jump").cloned().unwrap_or(Value::Null),
+            "match_reason" => hit.get("match_reason").cloned().unwrap_or(Value::Null),
+            "matched_excerpt" => hit.get("matched_excerpt").cloned().unwrap_or(Value::Null),
             "kinds" => hit["kinds"].clone(),
             "path" => first_src
                 .and_then(|s| s.get("path"))
@@ -1201,6 +1217,198 @@ fn build_fts_query(raw: &str) -> (String, Option<String>) {
     (expr, phrase_lower)
 }
 
+fn extract_decimal_tokens(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for tok in raw.split_whitespace() {
+        let stripped = tok
+            .trim_matches(|c: char| !c.is_ascii_digit() && c != '.' && c != ',')
+            .replace(',', "");
+        if let Some((int_p, frac_p)) = stripped.split_once('.') {
+            if !int_p.is_empty()
+                && int_p.bytes().all(|b| b.is_ascii_digit())
+                && frac_p.len() == 2
+                && frac_p.bytes().all(|b| b.is_ascii_digit())
+            {
+                out.push(format!("{int_p}.{frac_p}"));
+            }
+        }
+    }
+    out
+}
+
+fn build_jump_target(path: &str, loc: &Value) -> String {
+    if let Some(page) = loc.get("page").and_then(Value::as_i64) {
+        return format!("{path}#page={page}");
+    }
+    if let Some(ms) = loc.get("at_ms").and_then(Value::as_f64) {
+        let sec = (ms / 10.0).round() / 100.0;
+        return format!("{path}#t={sec}s");
+    }
+    if let (Some(f), Some(l)) = (
+        loc.get("first").and_then(Value::as_i64),
+        loc.get("last").and_then(Value::as_i64),
+    ) {
+        if l > f {
+            return format!("{path}#L{f}-{l}");
+        }
+    }
+    path.to_string()
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+pub fn format_hits_human(res: &Value) -> String {
+    let mut lines = Vec::new();
+    let hits = res.get("hits").and_then(Value::as_array);
+    let results = res.get("results").and_then(Value::as_array);
+    if let Some(arr) = hits {
+        if arr.is_empty() {
+            lines.push("No matching files found.".to_string());
+        } else {
+            for (idx, h) in arr.iter().enumerate() {
+                let jump = h
+                    .get("jump")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        h["sources"]
+                            .as_array()
+                            .and_then(|s| s.first())
+                            .and_then(|s| s["path"].as_str())
+                    })
+                    .unwrap_or("<unknown>");
+                let media = h["media"].as_str().unwrap_or("other");
+                let kinds = h["kinds"]
+                    .as_array()
+                    .map(|ks| {
+                        ks.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                let pver = h["plugin_version"].as_str().unwrap_or("");
+                let total_str = h["evidence"]
+                    .as_array()
+                    .and_then(|ev| ev.iter().find(|e| e["field"] == "total_candidate"))
+                    .and_then(|e| e.get("value"))
+                    .map(|v| {
+                        let dec = v["decimal"].as_str().unwrap_or("");
+                        match v["currency"].as_str() {
+                            Some(cur) if !cur.is_empty() => format!("  total: {cur} {dec}"),
+                            _ => format!("  total: {dec}"),
+                        }
+                    })
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "#{}  {jump}  [{media} | {kinds}]  ({pver}){total_str}",
+                    idx + 1
+                ));
+                if let Some(why) = h["match_reason"].as_str() {
+                    lines.push(format!("    why: {why}"));
+                }
+                let snip = h["matched_excerpt"]
+                    .as_str()
+                    .or_else(|| {
+                        h["evidence"]
+                            .as_array()
+                            .and_then(|ev| ev.iter().find(|e| e["field"] == "text"))
+                            .and_then(|e| e["excerpt"].as_str())
+                    })
+                    .unwrap_or("");
+                let one_line = snip.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !one_line.is_empty() {
+                    let clipped: String = one_line.chars().take(180).collect();
+                    lines.push(format!("    \"{clipped}\""));
+                }
+            }
+        }
+    } else if let Some(arr) = results {
+        let fields: Vec<&str> = res["fields"]
+            .as_array()
+            .map(|f| f.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if arr.is_empty() {
+            lines.push("No matching files found.".to_string());
+        } else {
+            for (idx, row) in arr.iter().enumerate() {
+                if let Some(vals) = row.as_array() {
+                    let pairs: Vec<String> = fields
+                        .iter()
+                        .zip(vals.iter())
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect();
+                    lines.push(format!("#{}  {}", idx + 1, pairs.join("  ")));
+                }
+            }
+        }
+    }
+    if let Some(warns) = res["warnings"].as_array() {
+        let ws: Vec<&str> = warns.iter().filter_map(Value::as_str).collect();
+        if !ws.is_empty() {
+            lines.push(format!("warnings: {}", ws.join(", ")));
+        }
+    }
+    lines.join("\n") + "\n"
+}
+
+pub fn format_plugins_human(res: &Value) -> String {
+    let mut lines = Vec::new();
+    let plugins = res["plugins"].as_array();
+    let Some(arr) = plugins else {
+        return "No plugins reported.\n".to_string();
+    };
+    if arr.is_empty() {
+        lines.push(if res["stale_only"].as_bool() == Some(true) {
+            "All indexed plugins are up to date (0 stale assets).".to_string()
+        } else {
+            "No plugins loaded.".to_string()
+        });
+        return lines.join("\n") + "\n";
+    }
+    let mut total_stale: i64 = 0;
+    for p in arr {
+        let id = p["id"].as_str().unwrap_or("?");
+        let ver = p["version"].as_str().unwrap_or("?");
+        let status = p["status"].as_str().unwrap_or("core");
+        let kind = p["kind"].as_str().unwrap_or("builtin");
+        let enabled = if p["enabled_by_default"].as_bool() == Some(true) {
+            "default"
+        } else {
+            "opt-in"
+        };
+        let extra = match (
+            p.get("indexed_assets").and_then(Value::as_i64),
+            p.get("stale_assets").and_then(Value::as_i64),
+        ) {
+            (Some(idx), Some(st)) => {
+                total_stale += st;
+                format!("  indexed={idx} stale={st}")
+            }
+            _ => String::new(),
+        };
+        lines.push(format!(
+            "- {id:<18} {ver:<32} [{kind}/{status}/{enabled}]{extra}"
+        ));
+    }
+    if total_stale > 0 {
+        lines.push(format!(
+            "\nNext: re-run `sift --home <STATE> index --source <ALIAS> --root <DIR>` to upgrade only the {total_stale} stale asset(s)."
+        ));
+    }
+    if let Some(refused) = res["refused_unproven"].as_array() {
+        let names: Vec<&str> = refused.iter().filter_map(Value::as_str).collect();
+        if !names.is_empty() {
+            lines.push(format!(
+                "Unproven / not added (exit 3): {}",
+                names.join(", ")
+            ));
+        }
+    }
+    lines.join("\n") + "\n"
+}
+
 fn select(
     c: &Connection,
     q: &Search,
@@ -1273,13 +1481,21 @@ fn select(
         }
         None => (None, None),
     };
+    let query_decimals = q
+        .text
+        .as_deref()
+        .map(extract_decimal_tokens)
+        .unwrap_or_default();
     let (fields, restriction) = if phrase.is_some() {
         (
-            "snippet(words,0,'','','…',24),bm25(words)",
+            "snippet(words,0,'','','…',24),bm25(words),snippet(words,0,'[',']','…',20)",
             "words MATCH ?1",
         )
     } else {
-        ("substr(words.body,1,220),0", "?1 IS NULL")
+        (
+            "substr(words.body,1,220),0,substr(words.body,1,200)",
+            "?1 IS NULL",
+        )
     };
     let has_plugin_cols = c
         .prepare("SELECT plugin_id, plugin_version, vector_plugin_version FROM segments LIMIT 0")
@@ -1329,10 +1545,11 @@ fn select(
         let kinds: Value = serde_json::from_str(&r.get::<_, String>(7)?)?;
         let mut ev: Vec<Value> = serde_json::from_str(&r.get::<_, String>(9)?)?;
         let method_s: String = r.get(8)?;
-        let raw_pid: String = r.get(13)?;
-        let raw_pver: String = r.get(14)?;
-        let vec_pver: Option<String> = r.get(15)?;
-        let exact_phrase_hit: i64 = r.get(16)?;
+        let raw_pid: String = r.get(14)?;
+        let raw_pver: String = r.get(15)?;
+        let vec_pver: Option<String> = r.get(16)?;
+        let exact_phrase_hit: i64 = r.get(17)?;
+        let matched_snip: String = r.get(13)?;
         let seg_plugin_id = if raw_pid.is_empty() {
             match method_s.as_str() {
                 "ocr" => "ocr".to_string(),
@@ -1351,8 +1568,35 @@ fn select(
         } else {
             raw_pver
         };
-        // Decoupled query-time scoring: base BM25 + exact contiguous phrase boost.
+        // Decoupled query-time scoring: base BM25 + exact-phrase boost + receipt/invoice total match boost.
         let mut score = -r.get::<_, f64>(12)? + if exact_phrase_hit == 1 { 2.0 } else { 0.0 };
+        let mut score_type: Option<&'static str> = if phrase.is_some() {
+            Some("text_rank")
+        } else {
+            None
+        };
+        let mut total_matched_label: Option<String> = None;
+        if !query_decimals.is_empty() {
+            for e in &ev {
+                if e.get("field").and_then(Value::as_str) == Some("total_candidate") {
+                    if let Some(dec) = e["value"].get("decimal").and_then(Value::as_str) {
+                        if query_decimals.iter().any(|qd| qd == dec) {
+                            score += 3.0;
+                            let cur = e["value"]
+                                .get("currency")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            total_matched_label = Some(if cur.is_empty() {
+                                format!("total {dec}")
+                            } else {
+                                format!("total {cur} {dec}")
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         if let Some((anchor, window)) = nearby {
             if let Some(t) = anchor["locator"]["at_ms"].as_i64() {
                 if anchor["asset_id"] != hash {
@@ -1365,6 +1609,7 @@ fn select(
                     continue;
                 }
                 score = ms as f64;
+                score_type = Some("nearby");
             } else {
                 let Some(time) = &captured else { continue };
                 let diff: i64 = c.query_row(
@@ -1376,6 +1621,7 @@ fn select(
                     continue;
                 }
                 score = diff as f64;
+                score_type = Some("nearby");
             }
         }
         if let (Some(lat), Some(lon)) = (r.get::<_, Option<f64>>(3)?, r.get::<_, Option<f64>>(4)?) {
@@ -1388,35 +1634,89 @@ fn select(
                 }
                 geo["score"] = json!(distance);
                 geo["score_type"] = json!("distance_km");
+                if score_type.is_none() {
+                    score = -distance;
+                    score_type = Some("distance_km");
+                }
             }
             ev.push(geo)
         } else if q.near.is_some() {
             continue;
         }
+        let mut visual_score: Option<f64> = None;
         if !vec.is_empty() {
             let Some(bytes) = r.get::<_, Option<Vec<u8>>>(10)? else {
                 continue;
             };
             ensure!(bytes.len() == 4 * vec.len(), "incompatible vectors");
-            score = bytes
+            let vs: f64 = bytes
                 .as_chunks::<4>()
                 .0
                 .iter()
                 .zip(vec)
                 .map(|(v, x)| f64::from(f32::from_le_bytes(*v) * x))
                 .sum();
+            score = vs;
+            score_type = Some("cosine");
+            visual_score = Some(vs);
             let v_ver = vec_pver
                 .as_deref()
                 .unwrap_or(plugin::PLUGIN_VISUAL_EMBED_VER);
-            ev.push(json!({"field":"visual","method":"visual","plugin_id":"visual_embed","version":v_ver,"score":score,"score_type":"cosine"}));
+            ev.push(json!({"field":"visual","method":"visual","plugin_id":"visual_embed","version":v_ver,"score":vs,"score_type":"cosine"}));
         }
         let snippet: String = r.get(11)?;
         if !snippet.is_empty() {
             ev.push(json!({"field":"text","method":method_s,"plugin_id":seg_plugin_id,"version":seg_plugin_ver,"excerpt":snippet.chars().take(750).collect::<String>()}));
         }
         ev.push(json!({"method":"metadata","field":"locator","version":"1","value":loc}));
+        let primary_path = paths
+            .iter()
+            .find(|p| p["available"].as_bool() == Some(true))
+            .or_else(|| paths.first())
+            .and_then(|p| p["path"].as_str())
+            .unwrap_or("");
+        let jump = build_jump_target(primary_path, &loc);
+        let mut reason_parts: Vec<String> = Vec::new();
+        if let Some(vs) = visual_score {
+            reason_parts.push(format!("visual match ({:.3})", vs));
+        } else if phrase.is_some() {
+            let mut tags = Vec::new();
+            if exact_phrase_hit == 1 {
+                tags.push("exact phrase".to_string());
+            } else if q
+                .text
+                .as_deref()
+                .is_some_and(|t| t.trim().starts_with('"') && t.trim().ends_with('"'))
+            {
+                tags.push("quoted phrase".to_string());
+            } else {
+                tags.push("all words".to_string());
+            }
+            if let Some(tm) = &total_matched_label {
+                tags.push(tm.clone());
+            }
+            reason_parts.push(format!("text match ({})", tags.join(", ")));
+        } else if q.plugin.is_some() {
+            reason_parts.push("plugin match".to_string());
+        } else if score_type == Some("nearby") {
+            reason_parts.push("nearby capture".to_string());
+        } else if q.near.is_some() {
+            reason_parts.push("GPS proximity".to_string());
+        } else {
+            reason_parts.push("filter match".to_string());
+        }
+        if let Some(page) = loc.get("page").and_then(Value::as_i64) {
+            reason_parts.push(format!("page {page}"));
+        } else if let Some(ms) = loc.get("at_ms").and_then(Value::as_f64) {
+            let total_s = (ms / 1000.0).round() as u64;
+            reason_parts.push(format!("{}:{:02}", total_s / 60, total_s % 60));
+        }
+        reason_parts.push(seg_plugin_ver.clone());
+        let match_reason = reason_parts.join(" · ");
         let mut data = json!({"hit_id":hit,"asset_id":hash,"segment_id":hit,"media":r.get::<_,String>(1)?,"sources":paths,
-             "captured_at":captured,"kinds":kinds,"locator":loc,"plugin_id":seg_plugin_id,"plugin_version":seg_plugin_ver,"evidence":ev});
+             "captured_at":captured,"kinds":kinds,"locator":loc,"jump":jump,"match_reason":match_reason,
+             "matched_excerpt":matched_snip.chars().take(360).collect::<String>(),"score":score_type.map(|_| round3(score)),"score_type":score_type,
+             "plugin_id":seg_plugin_id,"plugin_version":seg_plugin_ver,"evidence":ev});
         if let Some(vp) = vec_pver {
             data["vector_plugin_version"] = Value::String(vp);
         }
@@ -1488,5 +1788,17 @@ mod tests {
             validate(&serde_json::from_value(json!({"plugin":"dept_tagger"})).unwrap()).is_ok()
         );
         assert!(validate(&serde_json::from_value(json!({"plugin":"../bad"})).unwrap()).is_err());
+        assert_eq!(
+            extract_decimal_tokens("acme $284.50, 1,250.00"),
+            vec!["284.50", "1250.00"]
+        );
+        assert_eq!(
+            build_jump_target("a.pdf", &json!({"type":"page","page":3})),
+            "a.pdf#page=3"
+        );
+        assert_eq!(
+            build_jump_target("v.mp4", &json!({"type":"transcript","at_ms":6500})),
+            "v.mp4#t=6.5s"
+        );
     }
 }
