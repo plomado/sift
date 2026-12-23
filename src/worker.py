@@ -255,7 +255,7 @@ def total_candidates(text):
                 continue
             if label.casefold() == "total" and re.search(r"^\s*rounding\b", qual, re.I):
                 continue
-            if re.search(r"\b(?:gst|vat)\b", qual, re.I) and not re.search(r"\b(?:incl|inclusive)\w*", qual, re.I):
+            if re.search(r"^\s*\(?\s*(?:gst|vat)\b", qual, re.I):
                 continue
             if re.search(r"\d[.,]\d\d|[-−]", qual):
                 continue
