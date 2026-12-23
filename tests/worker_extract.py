@@ -104,9 +104,41 @@ def main() -> None:
         "CASH                10.00\n"
         "CHANGE               1.52\n"
     )
-    k4, _ = classify(r4)
+    k4, e4 = classify(r4)
     check("receipt_split_line_ocr", "receipt" in k4, f"kinds={k4}")
-    check("total_split_line_ocr", Decimal("8.48") in _totals(w, r4), f"got={_totals(w, r4)}")
+    check(
+        "total_split_line_ocr_exact_myr",
+        [(e["value"]["decimal"], e["value"]["currency"]) for e in e4 if e["field"] == "total_candidate"] == [("8.48", "MYR")],
+        f"ev={e4}",
+    )
+
+    # Verifier regression cases: qualifier currency, GST/VAT %, digit boundary, Total Paid/Due/rounding, Synopsis legal.
+    for line, expected in (
+        ("Total (USD) 42.18", [("42.18", "USD")]),
+        ("Total USD: 42.18", [("42.18", "USD")]),
+        ("Total amount (USD): 42.18", [("42.18", "USD")]),
+        ("Total (EUR) 42,18", [("42.18", "EUR")]),
+        ("Total (RM) 42.18", [("42.18", "MYR")]),
+        ("Total (USD)\n42.18", [("42.18", "USD")]),
+        ("Total GST 6% 0.48", []),
+        ("Total GST (6%) 0.48", []),
+        ("Total VAT 20% 10.00", []),
+        ("Total (GST 6%) 0.60", []),
+        ("Total 123456789.00", []),
+        ("Total #123456789.00", []),
+        ("Total $123456789.00", []),
+        ("Total ref123456789.00", []),
+        ("Total order12.34", []),
+        ("Total Due 100.00", []),
+        ("Total rounding 0.02", []),
+    ):
+        got = [(e["value"]["decimal"], e["value"]["currency"]) for e in w["total_candidates"](line)]
+        check(f"tc:{line!r}", got == expected, f"got={got} expected={expected}")
+
+    paid_vs_tot = _totals(w, "Total 42.18\nTotal Paid 50.00\nChange 7.82")
+    check("total_paid_does_not_drop_total", Decimal("42.18") in paid_vs_tot, f"got={paid_vs_tot}")
+    syn_legal = classify("MASTER SERVICES AGREEMENT\nSynopsis of Terms\nGoverning law applies and both parties shall indemnify each other.\n")[0]
+    check("legal_synopsis_of_terms", "legal" in syn_legal, f"kinds={syn_legal}")
 
     # Explicit USD currency preserved (required by tests/accept.py).
     r5 = "SHOP\nReceipt 5\nSubtotal USD 39.00\nTax USD 3.18\nTotal USD 42.18\nPaid by card USD 50.00\nChange USD 7.82\n"
@@ -211,6 +243,17 @@ def main() -> None:
         assert lp.is_file() and (lp.stat().st_mode & 0o777) == 0o600
         st = summarize_loops(work)
         assert st["total_entries"] == 1 and st["unique_loops_logged"] == 1
+        for bad_kwargs in (
+            dict(loop_num=True, phase=1, rattleproject_task="x", hypothesis="y", decision="keep"),
+            dict(loop_num=1, phase=False, rattleproject_task="x", hypothesis="y", decision="keep"),
+            dict(loop_num=1, phase=1, rattleproject_task="x", hypothesis="y", decision="keep", public100_metrics={"text": "bad"}),
+        ):
+            try:
+                record_loop(work, **bad_kwargs)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"record_loop failed to reject {bad_kwargs}")
         try:
             record_loop(REPO, loop_num=1, phase=1, rattleproject_task="x", hypothesis="y", decision="keep")
         except ValueError:

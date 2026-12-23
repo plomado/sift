@@ -182,30 +182,27 @@ _CURRENCY_MAP = {
 }
 _MONEY_NUM_PAT = r"(?:\d{1,3}(?:,\d{3})+|\d{1,8})[.,]\s?\d\d"
 _CUR_TOK_PAT = r"(?:USD|EUR|GBP|CAD|AUD|MYR|CHF|RM|[$€£¥])"
-_AMOUNT_TOKEN_RE = re.compile(
-    rf"(?P<pre>{_CUR_TOK_PAT})?\s*(?P<num>{_MONEY_NUM_PAT})\s*(?P<post>USD|EUR|GBP|CAD|AUD|MYR|CHF|RM)?",
-    re.I,
-)
 _STANDALONE_AMOUNT_RE = re.compile(
-    rf"^\s*(?P<pre>{_CUR_TOK_PAT})?\s*(?P<num>{_MONEY_NUM_PAT})\s*(?P<post>USD|EUR|GBP|CAD|AUD|MYR|CHF|RM)?\s*[\W_]*$",
+    rf"^\s*(?P<pre>{_CUR_TOK_PAT})?\s*(?P<num>{_MONEY_NUM_PAT})(?!\d)\s*(?P<post>USD|EUR|GBP|CAD|AUD|MYR|CHF|RM)?\s*[\W_]*$",
     re.I,
 )
 _TOTAL_LABEL_EXCLUDE_RE = re.compile(
-    r"\b(sub|sub-total|subtotal|quantity|qty|items?|tax\b|gst\s+summary|excl\w*|discount|change|cash|tendered|tip|gratuity|savings|levy|balance\s+due)\b",
+    r"\b(sub|sub-total|subtotal|quantity|qty|items?|tax\b|gst\s+summary|excl\w*|discount|change|cash|tendered|tip|gratuity|savings|levy|due)\b",
     re.I,
 )
+_QUAL_CURRENCY_RE = re.compile(r"\b(USD|EUR|GBP|CAD|AUD|MYR|CHF|RM)\b", re.I)
 _TOTAL_SAME_LINE_RE = re.compile(
-    rf"^\s*(?P<label>grand\s+total|rounded\s+total|round\s+total|total\s+after\s+rounding|net\s+total|total\s+amount|total\s+sales|total\s+paid|total\s+due|amount\s+charged|amount\s+paid|balance\s+paid|net\s+payable|card\s+paid|total)\b(?P<qual>.{{0,42}}?)(?:(?P<pre>{_CUR_TOK_PAT})\s*)?(?P<num>{_MONEY_NUM_PAT})(?:\s*(?P<post>USD|EUR|GBP|CAD|AUD|MYR|CHF|RM))?\s*[\W_]*$",
+    rf"^\s*(?P<label>grand\s+total|rounded\s+total|round\s+total|total\s+after\s+rounding|net\s+total|total\s+amount|total\s+sales|total\s+paid|amount\s+charged|amount\s+paid|balance\s+paid|net\s+payable|card\s+paid|total)\b(?P<qual>.{{0,42}}?)(?:(?<![A-Za-z0-9#.,])(?P<pre>{_CUR_TOK_PAT})\s*|(?<![A-Za-z0-9#.,]))(?P<num>{_MONEY_NUM_PAT})(?!\d)(?:\s*(?P<post>USD|EUR|GBP|CAD|AUD|MYR|CHF|RM))?\s*[\W_]*$",
     re.I,
 )
 _TOTAL_LABEL_ONLY_RE = re.compile(
-    r"^\s*(?P<label>grand\s+total|rounded\s+total|round\s+total|total\s+after\s+rounding|net\s+total|total\s+amount|total\s+paid|balance\s+paid|amount\s+charged|amount\s+paid|net\s+payable|total)(?:\s*(?:\([^)]{1,20}\)|incl\.?\s*(?:gst|vat|tax)|after\s+rounding|payable|due))?\s*[:=-]?\s*$",
+    r"^\s*(?P<label>grand\s+total|rounded\s+total|round\s+total|total\s+after\s+rounding|net\s+total|total\s+amount|total\s+paid|balance\s+paid|amount\s+charged|amount\s+paid|net\s+payable|total)(?:\s*(?:\([^)]{1,20}\)|incl\.?\s*(?:gst|vat|tax)|after\s+rounding|payable))?\s*[:=-]?\s*$",
     re.I,
 )
 _RULE_LINE_RE = re.compile(r"^[\s\-_=*~.]{2,}$")
 
 
-def _normalize_money(raw_num, pre, post):
+def _normalize_money(raw_num, pre, post, qual_hint=""):
     cleaned = raw_num.replace(" ", "")
     # Strip thousands commas while preserving decimal separator.
     if re.search(r",\d{3}(?:[.,]|$)", cleaned):
@@ -217,6 +214,10 @@ def _normalize_money(raw_num, pre, post):
     else:
         cleaned = cleaned.replace(",", ".")
     raw_cur = (post or pre or "").upper()
+    if not raw_cur and qual_hint:
+        cm = _QUAL_CURRENCY_RE.search(qual_hint)
+        if cm:
+            raw_cur = cm.group(1).upper()
     currency = _CURRENCY_MAP.get(raw_cur)
     return cleaned, currency
 
@@ -225,7 +226,7 @@ def _label_rank(label, qualifier=""):
     both = (label + " " + qualifier).casefold()
     if re.search(r"\b(?:grand|round(?:ed)?)\b|amount\s+charged", both):
         return 3
-    if re.search(r"net\s+total|total\s+amount|total\s+sales|total\s+paid|balance\s+paid|amount\s+paid|net\s+payable", both):
+    if re.search(r"net\s+total|total\s+amount|total\s+sales|balance\s+paid|amount\s+paid|net\s+payable", both):
         return 2
     return 1
 
@@ -252,11 +253,13 @@ def total_candidates(text):
             qual = match.group("qual") or ""
             if _TOTAL_LABEL_EXCLUDE_RE.search(qual):
                 continue
-            if re.fullmatch(r"\s*(?:gst|vat|sales\s+tax)[\s:]*", qual, re.I):
+            if label.casefold() == "total" and re.search(r"^\s*rounding\b", qual, re.I):
+                continue
+            if re.search(r"\b(?:gst|vat)\b", qual, re.I) and not re.search(r"\b(?:incl|inclusive)\w*", qual, re.I):
                 continue
             if re.search(r"\d[.,]\d\d|[-−]", qual):
                 continue
-            amount, currency = _normalize_money(match.group("num"), match.group("pre"), match.group("post"))
+            amount, currency = _normalize_money(match.group("num"), match.group("pre"), match.group("post"), qual_hint=qual)
             record(_label_rank(label, qual), amount, currency, line.strip())
             continue
 
@@ -274,7 +277,7 @@ def total_candidates(text):
                     continue
                 amt_m = _STANDALONE_AMOUNT_RE.match(nxt)
                 if amt_m:
-                    amount, currency = _normalize_money(amt_m.group("num"), amt_m.group("pre"), amt_m.group("post"))
+                    amount, currency = _normalize_money(amt_m.group("num"), amt_m.group("pre"), amt_m.group("post"), qual_hint=line)
                     record(_label_rank(label), amount, currency, f"{line.strip()} {nxt}")
                 break
 
@@ -354,7 +357,7 @@ def classify(text):
 
     casual_narrative = bool(
         re.search(
-            r"\b(courtroom drama|act\s+iii|synopsis|ask a lawyer|review blog|personal essay|closing monologue)\b",
+            r"\b(courtroom drama|act\s+iii|drama synopsis|plot synopsis|movie synopsis|ask a lawyer|review blog|personal essay|closing monologue)\b",
             norm,
         )
     )

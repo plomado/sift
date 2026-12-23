@@ -35,16 +35,20 @@ def record_loop(
     notes: str | None = None,
 ) -> dict[str, Any]:
     """Append one strictly non-content improvement loop record to <work_dir>/improvement_loops.jsonl."""
-    if not (1 <= loop_num <= 200):
-        raise ValueError(f"loop_num must be between 1 and 200, got {loop_num}")
-    if not (1 <= phase <= 10):
-        raise ValueError(f"phase must be between 1 and 10, got {phase}")
+    if isinstance(loop_num, bool) or not isinstance(loop_num, int) or not (1 <= loop_num <= 200):
+        raise ValueError(f"loop_num must be an integer between 1 and 200, got {loop_num!r}")
+    if isinstance(phase, bool) or not isinstance(phase, int) or not (1 <= phase <= 10):
+        raise ValueError(f"phase must be an integer between 1 and 10, got {phase!r}")
     if decision not in VALID_DECISIONS:
         raise ValueError(f"Invalid decision '{decision}'; expected one of {VALID_DECISIONS}")
     if not rattleproject_task.strip() or not hypothesis.strip():
         raise ValueError("rattleproject_task and hypothesis must be non-empty")
-    if public100_metrics is not None and not isinstance(public100_metrics, dict):
-        raise ValueError("public100_metrics must be a JSON object of non-content counts/rates")
+    if public100_metrics is not None:
+        if not isinstance(public100_metrics, dict) or not all(
+            isinstance(k, str) and (v is None or isinstance(v, (bool, int, float)))
+            for k, v in public100_metrics.items()
+        ):
+            raise ValueError("public100_metrics must be a JSON object of non-content scalar counts/rates")
 
     entry: dict[str, Any] = {
         "harness_version": HARNESS_VERSION,
