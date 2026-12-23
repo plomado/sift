@@ -533,6 +533,56 @@ def main() -> None:
         rc, m3, _ = _run([sift_bin, "--home", str(p4_home), "search", "--text", "2025", "--fields", "id,path"], env=no_models_env)
         assert rc == 0 and {r[1] for r in json.loads(m3)["results"]} == {"scanned_inv.pdf", "ledger.csv"}, m3
 
+        # Q-T4 (docs/INTENT.md): multi-drive same-SHA copies, rename, unplugged drive [offline], lost file hint & --include-historical
+        q4_lap = root / "q4_laptop"
+        q4_usb = root / "q4_usb"
+        q4_home = root / "q4_home"
+        q4_lap.mkdir(mode=0o700)
+        q4_usb.mkdir(mode=0o700)
+        q4_home.mkdir(mode=0o700)
+        (q4_lap / "house_warranty.txt").write_text("roof warranty certificate 420 industrial\n", encoding="utf-8")
+        (q4_usb / "scan_0042.txt").write_bytes((q4_lap / "house_warranty.txt").read_bytes())
+        (q4_lap / "lost_tax_note.txt").write_text("charitable receipt 7741 harbor food bank\n", encoding="utf-8")
+
+        rc, out, err = _run([sift_bin, "--home", str(q4_home), "index", "--source", "laptop", "--root", str(q4_lap)], env=no_models_env)
+        assert rc == 0, f"q4 lap index failed: {rc} {out} {err}"
+        rc, out, err = _run([sift_bin, "--home", str(q4_home), "index", "--source", "usb", "--root", str(q4_usb)], env=no_models_env)
+        assert rc == 0, f"q4 usb index failed: {rc} {out} {err}"
+
+        # Rename on laptop, delete lost_tax_note.txt, unplug usb
+        (q4_lap / "house_warranty.txt").rename(q4_lap / "roof_warranty_2025.txt")
+        (q4_lap / "lost_tax_note.txt").unlink()
+        rc, out, err = _run([sift_bin, "--home", str(q4_home), "index", "--source", "laptop", "--root", str(q4_lap)], env=no_models_env)
+        assert rc == 0, f"q4 lap reindex failed: {rc} {out} {err}"
+        q4_usb.rename(root / "q4_usb_unplugged")
+
+        rc, w_h, _ = _run([sift_bin, "--home", str(q4_home), "search", "--text", "warranty", "--human"], env=no_models_env)
+        assert rc == 0 and "[laptop] roof_warranty_2025.txt" in w_h and "[usb (offline)] scan_0042.txt" in w_h and "formerly:" in w_h and "house_warranty.txt" in w_h, w_h
+        rc, w_j, _ = _run([sift_bin, "--home", str(q4_home), "search", "--text", "warranty", "--fields", "id,asset_state,locations_count"], env=no_models_env)
+        assert rc == 0 and json.loads(w_j)["results"][0][1:] == ["available", 2], w_j
+
+        # Lost file warns on default search, shows [lost · last seen ...] with --include-historical
+        rc, l_h, _ = _run([sift_bin, "--home", str(q4_home), "search", "--text", "charitable receipt", "--human"], env=no_models_env)
+        assert rc == 0 and "1 lost/historical match(es) exist in the index" in l_h and "--include-historical" in l_h, l_h
+        rc, l_j, _ = _run([sift_bin, "--home", str(q4_home), "search", "--text", "charitable receipt"], env=no_models_env)
+        assert rc == 0 and json.loads(l_j)["historical_only_matches"] == 1, l_j
+        rc, lh_h, _ = _run([sift_bin, "--home", str(q4_home), "search", "--text", "charitable receipt", "--include-historical", "--human"], env=no_models_env)
+        assert rc == 0 and "[lost · last seen " in lh_h and "[laptop (lost, last seen " in lh_h, lh_h
+        l_hid = json.loads(_run([sift_bin, "--home", str(q4_home), "search", "--text", "charitable receipt", "--include-historical"], env=no_models_env)[1])["hits"][0]["hit_id"]
+        rc, li_h, _ = _run([sift_bin, "--home", str(q4_home), "inspect", l_hid, "--human"], env=no_models_env)
+        assert rc == 0 and "Historical locations (lost or moved):" in li_h and "[laptop | lost]" in li_h, li_h
+        w_sha = json.loads(_run([sift_bin, "--home", str(q4_home), "search", "--text", "warranty"], env=no_models_env)[1])["hits"][0]["asset_id"]
+        rc, wa_h, _ = _run([sift_bin, "--home", str(q4_home), "asset", w_sha[:12], "--human"], env=no_models_env)
+        assert rc == 0 and "[laptop | available]" in wa_h and "[usb | offline]" in wa_h and "[laptop | lost]" in wa_h, wa_h
+
+        # Remove laptop warranty too (keep unrelated file so source is non-empty) -> [offline]
+        (q4_lap / "other.txt").write_text("unrelated note\n", encoding="utf-8")
+        (q4_lap / "roof_warranty_2025.txt").unlink()
+        rc, out, err = _run([sift_bin, "--home", str(q4_home), "index", "--source", "laptop", "--root", str(q4_lap)], env=no_models_env)
+        assert rc == 0, f"q4 lap remove failed: {rc} {out} {err}"
+        rc, off_h, _ = _run([sift_bin, "--home", str(q4_home), "search", "--text", "warranty", "--human"], env=no_models_env)
+        assert rc == 0 and "[offline]" in off_h and "[usb (offline)] scan_0042.txt" in off_h, off_h
+
         # 10. Originals untouched
         for name, old_sha in orig_hashes.items():
             assert _sha256(src / name) == old_sha, f"original modified: {name}"

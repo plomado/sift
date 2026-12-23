@@ -230,6 +230,7 @@ struct SearchOutcome {
     total: usize,
     cursor: Option<String>,
     hits: Vec<Value>,
+    historical_only_matches: usize,
 }
 
 pub fn search(c: &Connection, q: &Search, worker: &mut Option<Worker>) -> Result<Value> {
@@ -253,13 +254,17 @@ pub fn search_with_opts_grouped(
     group_by_file: bool,
 ) -> Result<Value> {
     let out = search_inner(c, q, worker, include_historical, group_by_file)?;
-    Ok(json!({
+    let mut obj = json!({
         "coverage": out.info["coverage"],
         "snapshot": out.info["snapshot"],
         "warnings": out.warnings,
         "next_cursor": out.cursor,
         "hits": out.hits
-    }))
+    });
+    if out.historical_only_matches > 0 {
+        obj["historical_only_matches"] = json!(out.historical_only_matches);
+    }
+    Ok(obj)
 }
 
 pub fn search_compact_with_ids_grouped(
@@ -289,18 +294,19 @@ pub fn search_compact_with_ids_grouped(
             Value::Array(project_hit(h, &fields, has_vec))
         })
         .collect();
-    Ok((
-        json!({
-            "coverage": out.info["coverage"],
-            "snapshot": out.info["snapshot"],
-            "warnings": out.warnings,
-            "total": out.total,
-            "fields": fields,
-            "results": results,
-            "next_cursor": out.cursor
-        }),
-        ids,
-    ))
+    let mut obj = json!({
+        "coverage": out.info["coverage"],
+        "snapshot": out.info["snapshot"],
+        "warnings": out.warnings,
+        "total": out.total,
+        "fields": fields,
+        "results": results,
+        "next_cursor": out.cursor
+    });
+    if out.historical_only_matches > 0 {
+        obj["historical_only_matches"] = json!(out.historical_only_matches);
+    }
+    Ok((obj, ids))
 }
 
 fn jump_suffix(loc: &Value) -> String {
@@ -420,6 +426,31 @@ fn search_inner(
     if group_by_file {
         hits = group_hits_by_file(hits);
     }
+    let historical_only_matches = if !include_historical {
+        let has_hist = if has_table(c, "observations") {
+            scalar(
+                c,
+                "SELECT EXISTS(SELECT 1 FROM observations WHERE status='historical')",
+            )? == 1
+        } else {
+            scalar(
+                c,
+                "SELECT EXISTS(SELECT 1 FROM files WHERE present=0 AND error IS NULL AND hash IS NOT NULL)",
+            )? == 1
+        };
+        if has_hist {
+            let mut all_hits = select(c, q, &vector, None, None, true)?;
+            all_hits.retain(|h| h["asset_state"] == "lost");
+            if group_by_file {
+                all_hits = group_hits_by_file(all_hits);
+            }
+            all_hits.len()
+        } else {
+            0
+        }
+    } else {
+        0
+    };
     let total = hits.len();
     let limit = q.limit.unwrap_or(25);
     ensure!(offset <= total, "invalid offset");
@@ -431,6 +462,7 @@ fn search_inner(
         total,
         cursor,
         hits: hits.drain(offset..end).collect(),
+        historical_only_matches,
     })
 }
 
@@ -451,6 +483,8 @@ const VALID_FIELDS: &[&str] = &[
     "alias",
     "source",
     "observation_status",
+    "asset_state",
+    "locations_count",
     "at_ms",
     "at_s",
     "page",
@@ -558,6 +592,8 @@ fn project_hit(hit: &Value, fields: &[String], has_vec: bool) -> Vec<Value> {
                 .and_then(|s| s.get("observation_status"))
                 .cloned()
                 .unwrap_or(Value::Null),
+            "asset_state" => hit.get("asset_state").cloned().unwrap_or(Value::Null),
+            "locations_count" => hit.get("locations_count").cloned().unwrap_or(Value::Null),
             "at_ms" => hit["locator"].get("at_ms").cloned().unwrap_or(Value::Null),
             "at_s" => hit["locator"]
                 .get("at_ms")
@@ -1630,13 +1666,89 @@ fn strip_control(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect()
 }
 
+fn fmt_date_prefix(ts: Option<&str>) -> Option<String> {
+    let s = ts?.trim();
+    if s.len() >= 10 {
+        Some(strip_control(&s[..10]))
+    } else if !s.is_empty() {
+        Some(strip_control(s))
+    } else {
+        None
+    }
+}
+
+fn format_hit_locations(h: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let state = h["asset_state"].as_str().unwrap_or("available");
+    let srcs = h["sources"].as_array();
+    let hist = h["historical_locations"].as_array();
+    let src_len = srcs.map_or(0, Vec::len);
+    let has_hist = hist.is_some_and(|a| !a.is_empty());
+    if src_len > 1 || state != "available" || has_hist {
+        if let Some(arr) = srcs {
+            let mut items = Vec::new();
+            for s in arr.iter().take(4) {
+                let alias = strip_control(s["alias"].as_str().unwrap_or("?"));
+                let path = strip_control(s["path"].as_str().unwrap_or("?"));
+                let obs = s["observation_status"].as_str().unwrap_or("current");
+                let avail = s["available"].as_bool() == Some(true);
+                let tag = if obs == "historical" {
+                    match fmt_date_prefix(s["last_seen"].as_str()) {
+                        Some(d) => format!("{alias} (lost, last seen {d})"),
+                        None => format!("{alias} (lost)"),
+                    }
+                } else if !avail {
+                    format!("{alias} (offline)")
+                } else {
+                    alias
+                };
+                items.push(format!("[{tag}] {path}"));
+            }
+            if arr.len() > 4 {
+                items.push(format!("(+{} more)", arr.len() - 4));
+            }
+            if !items.is_empty() {
+                out.push(format!("    locations: {}", items.join(", ")));
+            }
+        }
+        if let Some(harr) = hist.filter(|a| !a.is_empty()) {
+            let mut fitems = Vec::new();
+            for l in harr.iter().take(3) {
+                let alias = strip_control(l["alias"].as_str().unwrap_or("?"));
+                let path = strip_control(l["path"].as_str().unwrap_or("?"));
+                let tag = match fmt_date_prefix(l["last_seen"].as_str()) {
+                    Some(d) => format!("{alias}, last seen {d}"),
+                    None => alias,
+                };
+                fitems.push(format!("[{tag}] {path}"));
+            }
+            if harr.len() > 3 {
+                fitems.push(format!("(+{} more)", harr.len() - 3));
+            }
+            out.push(format!("    formerly: {}", fitems.join(", ")));
+        }
+    }
+    out
+}
+
 pub fn format_hits_human(res: &Value) -> String {
     let mut lines = Vec::new();
+    let hist_only = res["historical_only_matches"].as_u64().unwrap_or(0);
     let hits = res.get("hits").and_then(Value::as_array);
     let results = res.get("results").and_then(Value::as_array);
     if let Some(arr) = hits {
         if arr.is_empty() {
-            lines.push("No matching files found.".to_string());
+            if hist_only > 0 {
+                lines.push(format!(
+                    "No active files matched, but {hist_only} lost/historical match(es) exist in the index."
+                ));
+                lines.push(
+                    "Re-run with --include-historical to see what they contained and where they were last seen."
+                        .to_string(),
+                );
+            } else {
+                lines.push("No matching files found.".to_string());
+            }
         } else {
             for (idx, h) in arr.iter().enumerate() {
                 let jump = strip_control(
@@ -1677,8 +1789,24 @@ pub fn format_hits_human(res: &Value) -> String {
                         }
                     })
                     .unwrap_or_default();
+                let state_badge = match h["asset_state"].as_str().unwrap_or("available") {
+                    "offline" => "  [offline]".to_string(),
+                    "lost" => {
+                        let newest_seen = h["sources"].as_array().and_then(|a| {
+                            a.iter()
+                                .filter_map(|s| s["last_seen"].as_str())
+                                .max()
+                                .and_then(|s| fmt_date_prefix(Some(s)))
+                        });
+                        match newest_seen {
+                            Some(d) => format!("  [lost · last seen {d}]"),
+                            None => "  [lost]".to_string(),
+                        }
+                    }
+                    _ => String::new(),
+                };
                 lines.push(format!(
-                    "#{}  {jump}  [{media} | {kinds}]  ({pver}){total_str}",
+                    "#{}  {jump}  [{media} | {kinds}]  ({pver}){total_str}{state_badge}",
                     idx + 1
                 ));
                 if let Some(why) = h["match_reason"].as_str() {
@@ -1698,6 +1826,7 @@ pub fn format_hits_human(res: &Value) -> String {
                     let clipped: String = strip_control(&one_line).chars().take(180).collect();
                     lines.push(format!("    \"{clipped}\""));
                 }
+                lines.extend(format_hit_locations(h));
                 if let Some(mcount) = h["matched_segments"].as_u64() {
                     if mcount > 1 {
                         let others: Vec<String> = h["other_matches"]
@@ -1724,6 +1853,11 @@ pub fn format_hits_human(res: &Value) -> String {
                     }
                 }
             }
+            if hist_only > 0 {
+                lines.push(format!(
+                    "Note: {hist_only} additional lost/historical match(es) exist in the index (add --include-historical to inspect)."
+                ));
+            }
         }
     } else if let Some(arr) = results {
         let fields: Vec<&str> = res["fields"]
@@ -1731,7 +1865,17 @@ pub fn format_hits_human(res: &Value) -> String {
             .map(|f| f.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
         if arr.is_empty() {
-            lines.push("No matching files found.".to_string());
+            if hist_only > 0 {
+                lines.push(format!(
+                    "No active files matched, but {hist_only} lost/historical match(es) exist in the index."
+                ));
+                lines.push(
+                    "Re-run with --include-historical to see what they contained and where they were last seen."
+                        .to_string(),
+                );
+            } else {
+                lines.push("No matching files found.".to_string());
+            }
         } else {
             for (idx, row) in arr.iter().enumerate() {
                 if let Some(vals) = row.as_array() {
@@ -1744,6 +1888,11 @@ pub fn format_hits_human(res: &Value) -> String {
                         .collect();
                     lines.push(format!("#{}  {}", idx + 1, pairs.join("  ")));
                 }
+            }
+            if hist_only > 0 {
+                lines.push(format!(
+                    "Note: {hist_only} additional lost/historical match(es) exist in the index (add --include-historical to inspect)."
+                ));
             }
         }
     }
@@ -1944,17 +2093,61 @@ pub fn format_inspect_human(res: &Value) -> String {
     if let Some(why) = hit["match_reason"].as_str() {
         lines.push(format!("  why:      {}", strip_control(why)));
     }
-    if let Some(paths) = res["resolved_paths"].as_array().filter(|a| !a.is_empty()) {
-        lines.push("Locations:".to_string());
-        for p in paths {
-            let alias = strip_control(p["alias"].as_str().unwrap_or(""));
-            let ap = strip_control(p["absolute_path"].as_str().unwrap_or(""));
-            let av = if p["available"].as_bool() == Some(true) {
+    let cur_locs = res["locations"]["current"]
+        .as_array()
+        .filter(|a| !a.is_empty());
+    let hist_locs = res["locations"]["historical"]
+        .as_array()
+        .filter(|a| !a.is_empty());
+    if let Some(arr) = cur_locs {
+        lines.push("Current locations:".to_string());
+        for loc in arr {
+            let alias = strip_control(loc["alias"].as_str().unwrap_or(""));
+            let path = strip_control(
+                loc["absolute_path"]
+                    .as_str()
+                    .or_else(|| loc["path"].as_str())
+                    .unwrap_or(""),
+            );
+            let av = if loc["available"].as_bool() == Some(true) {
                 "available"
             } else {
                 "offline"
             };
-            lines.push(format!("  - [{alias} | {av}] {ap}"));
+            let seen = fmt_date_prefix(loc["last_seen"].as_str())
+                .map(|d| format!("  (last seen {d})"))
+                .unwrap_or_default();
+            lines.push(format!("  - [{alias} | {av}] {path}{seen}"));
+        }
+    } else if hist_locs.is_none() {
+        if let Some(paths) = res["resolved_paths"].as_array().filter(|a| !a.is_empty()) {
+            lines.push("Locations:".to_string());
+            for p in paths {
+                let alias = strip_control(p["alias"].as_str().unwrap_or(""));
+                let ap = strip_control(p["absolute_path"].as_str().unwrap_or(""));
+                let av = if p["available"].as_bool() == Some(true) {
+                    "available"
+                } else {
+                    "offline"
+                };
+                lines.push(format!("  - [{alias} | {av}] {ap}"));
+            }
+        }
+    }
+    if let Some(arr) = hist_locs {
+        lines.push("Historical locations (lost or moved):".to_string());
+        for loc in arr {
+            let alias = strip_control(loc["alias"].as_str().unwrap_or(""));
+            let path = strip_control(
+                loc["absolute_path"]
+                    .as_str()
+                    .or_else(|| loc["path"].as_str())
+                    .unwrap_or(""),
+            );
+            let seen = fmt_date_prefix(loc["last_seen"].as_str())
+                .map(|d| format!("  (last seen {d})"))
+                .unwrap_or_default();
+            lines.push(format!("  - [{alias} | lost] {path}{seen}"));
         }
     }
     if let Some(details) = res["attributes"]["details"].as_object() {
@@ -2016,7 +2209,7 @@ pub fn format_asset_human(res: &Value) -> String {
     }
     for (bucket, label) in [
         ("current", "Current locations"),
-        ("historical", "Historical locations"),
+        ("historical", "Historical locations (lost or moved)"),
     ] {
         if let Some(arr) = res["locations"][bucket]
             .as_array()
@@ -2031,7 +2224,17 @@ pub fn format_asset_human(res: &Value) -> String {
                         .or_else(|| loc["path"].as_str())
                         .unwrap_or(""),
                 );
-                lines.push(format!("  - [{alias}] {path}"));
+                let state = if bucket == "historical" {
+                    "lost"
+                } else if loc["available"].as_bool() == Some(true) {
+                    "available"
+                } else {
+                    "offline"
+                };
+                let seen = fmt_date_prefix(loc["last_seen"].as_str())
+                    .map(|d| format!("  (last seen {d})"))
+                    .unwrap_or_default();
+                lines.push(format!("  - [{alias} | {state}] {path}{seen}"));
             }
         }
     }
@@ -2078,10 +2281,28 @@ fn select(
     include_historical: bool,
 ) -> Result<Vec<Value>> {
     let avail = sources(c)?;
+    let has_obs = has_table(c, "observations");
     let mut refs = std::collections::HashMap::<String, Vec<Value>>::new();
-    if include_historical && has_table(c, "observations") {
+    let mut hist_refs = std::collections::HashMap::<String, Vec<Value>>::new();
+    if has_obs {
+        let mut hstmt = c.prepare(
+            "SELECT o.hash, o.alias, o.path, o.last_seen FROM observations o
+             WHERE o.status='historical' AND (?1 IS NULL OR o.alias=?1)
+             ORDER BY o.last_seen DESC, o.alias, o.path",
+        )?;
+        let mut hrr = hstmt.query([&q.source])?;
+        while let Some(r) = hrr.next()? {
+            hist_refs.entry(r.get(0)?).or_default().push(json!({
+                "alias": r.get::<_, String>(1)?,
+                "path": r.get::<_, String>(2)?,
+                "last_seen": r.get::<_, String>(3)?,
+                "observation_status": "historical"
+            }));
+        }
+    }
+    if include_historical && has_obs {
         let mut stmt = c.prepare(
-            "SELECT o.hash, o.alias, o.path, o.status FROM observations o
+            "SELECT o.hash, o.alias, o.path, o.status, o.last_seen FROM observations o
              WHERE (?1 IS NULL OR o.alias=?1) ORDER BY o.status ASC, o.alias, o.path",
         )?;
         let mut rr = stmt.query([&q.source])?;
@@ -2093,7 +2314,8 @@ fn select(
                 "alias": alias,
                 "path": r.get::<_, String>(2)?,
                 "available": ok,
-                "observation_status": status
+                "observation_status": status,
+                "last_seen": r.get::<_, String>(4)?
             }));
         }
     } else if include_historical {
@@ -2118,6 +2340,27 @@ fn select(
                 "available": ok,
                 "observation_status": status
             }));
+        }
+    } else if has_obs {
+        let mut stmt = c.prepare(
+            "SELECT f.hash, f.alias, f.path, o.last_seen FROM files f
+             LEFT JOIN observations o ON o.hash=f.hash AND o.alias=f.alias AND o.path=f.path
+             WHERE f.present=1 AND f.error IS NULL AND (?1 IS NULL OR f.alias=?1)
+             ORDER BY f.alias, f.path",
+        )?;
+        let mut rr = stmt.query([&q.source])?;
+        while let Some(r) = rr.next()? {
+            let alias = r.get::<_, String>(1)?;
+            let ok = avail.iter().any(|(a, ok)| a == &alias && *ok);
+            let mut src_obj = json!({
+                "alias": alias,
+                "path": r.get::<_, String>(2)?,
+                "available": ok
+            });
+            if let Some(ls) = r.get::<_, Option<String>>(3)? {
+                src_obj["last_seen"] = json!(ls);
+            }
+            refs.entry(r.get(0)?).or_default().push(src_obj);
         }
     } else {
         let mut stmt = c.prepare(
@@ -2373,10 +2616,29 @@ fn select(
         }
         reason_parts.push(seg_plugin_ver.clone());
         let match_reason = reason_parts.join(" · ");
+        let asset_state = if paths.iter().any(|p| {
+            p["observation_status"].as_str().unwrap_or("current") == "current"
+                && p["available"].as_bool() == Some(true)
+        }) {
+            "available"
+        } else if paths
+            .iter()
+            .any(|p| p["observation_status"].as_str().unwrap_or("current") == "current")
+        {
+            "offline"
+        } else {
+            "lost"
+        };
         let mut data = json!({"hit_id":hit,"asset_id":hash,"segment_id":hit,"media":r.get::<_,String>(1)?,"sources":paths,
+             "asset_state":asset_state,"locations_count":paths.len(),
              "captured_at":captured,"kinds":kinds,"locator":loc,"jump":jump,"match_reason":match_reason,
              "matched_excerpt":matched_snip.chars().take(360).collect::<String>(),"score":score_type.map(|_| round3(score)),"score_type":score_type,
              "plugin_id":seg_plugin_id,"plugin_version":seg_plugin_ver,"evidence":ev});
+        if !include_historical {
+            if let Some(hl) = hist_refs.get(&hash).filter(|v| !v.is_empty()) {
+                data["historical_locations"] = Value::Array(hl.clone());
+            }
+        }
         if let Some(vp) = vec_pver {
             data["vector_plugin_version"] = Value::String(vp);
         }

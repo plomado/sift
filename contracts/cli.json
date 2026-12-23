@@ -211,6 +211,8 @@
         "alias",
         "source",
         "observation_status",
+        "asset_state",
+        "locations_count",
         "at_ms",
         "at_s",
         "page",
