@@ -119,7 +119,8 @@ def timing_coordination_lock(
     target = Path(lock_path) if lock_path is not None else (Path(env_lock) if env_lock else DEFAULT_TIMING_LOCK)
     resolved = _validate_no_symlinks(target)
     ensure_private_dir(resolved.parent)
-    fd = os.open(str(resolved), os.O_RDWR | os.O_CREAT, 0o600)
+    open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(resolved), open_flags, 0o600)
     os.fchmod(fd, 0o600)
     t0 = time.monotonic()
     acquired = False

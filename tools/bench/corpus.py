@@ -1202,7 +1202,7 @@ def _generate_frozen_eval_split(
                 for col_i, vtxt in enumerate((tok, "Ops", "Logged")):
                     tbl.cell(1, col_i).text = vtxt
             doc.save(out_dir / fname)
-            lay = "eval_layout_docx_heading_3coltbl"
+            lay = "eval_layout_docx_heading_only" if tier == "near_empty" else "eval_layout_docx_heading_3coltbl"
         elif ext == ".md":
             (out_dir / fname).write_text(body, encoding="utf-8")
             lay = "eval_layout_md_yaml_frontmatter"
@@ -1372,7 +1372,9 @@ def audit_leakage(work_dir: Path) -> dict[str, Any]:
     recs = {sp: gts[sp]["files"] for sp in SPLITS}
     disks = {sp: {p.name for p in split_dirs[sp].iterdir() if p.is_file() and not p.is_symlink()} for sp in SPLITS}
     syms = {sp: [p.name for p in split_dirs[sp].iterdir() if p.is_symlink()] for sp in SPLITS}
+    unexpected = {sp: [p.name for p in split_dirs[sp].iterdir() if not p.is_symlink() and not p.is_file()] for sp in SPLITS}
     symlinks_found = sum(len(v) for v in syms.values())
+    unexpected_entries_found = sum(len(v) for v in unexpected.values())
 
     hash_mismatches = 0
     for sp in SPLITS:
@@ -1444,6 +1446,7 @@ def audit_leakage(work_dir: Path) -> dict[str, Any]:
         and len(all_shas) == 350
         and all(disks[sp] == {r["file_id"] for r in recs[sp]} for sp in SPLITS)
         and symlinks_found == 0
+        and unexpected_entries_found == 0
         and hash_mismatches == 0
         and lock_valid
         and all(v == 0 for v in overlaps.values())
@@ -1460,6 +1463,7 @@ def audit_leakage(work_dir: Path) -> dict[str, Any]:
         "validation_shared_with_dev": validation_shared_with_dev,
         "hash_mismatches": hash_mismatches,
         "symlinks_found": symlinks_found,
+        "unexpected_entries_found": unexpected_entries_found,
     }
 
 
@@ -1480,7 +1484,12 @@ def generate_corpus(
     eval_dir = corpus_dir / "frozen_eval"
     eval_gt_path = work / "ground_truth_frozen_eval.json"
 
+    any_frozen = any(p.exists() or p.is_symlink() for p in (lock_path, eval_dir, eval_gt_path))
     has_frozen = lock_path.is_file() and eval_dir.is_dir() and eval_gt_path.is_file()
+    if any_frozen and not has_frozen and not force_unfreeze_eval:
+        raise RuntimeError(
+            "Incomplete or damaged frozen_eval state detected; refusing to overwrite without --force-unfreeze-eval"
+        )
     preserve_frozen = has_frozen and not force_unfreeze_eval
 
     if corpus_dir.exists() and not overwrite:
@@ -1531,7 +1540,7 @@ def generate_corpus(
             "eval_salt_id": eval_salt_id,
             "manifest_sha256": sha256_file(eval_gt_path),
             "corpus_tree_sha256": _corpus_tree_sha256(eval_recs),
-            "unfrozen_regenerated": bool(force_unfreeze_eval and has_frozen),
+            "unfrozen_regenerated": bool(force_unfreeze_eval and any_frozen),
         }
         write_private_json(lock_path, lock_payload)
         old_prov_eval = eval_prov

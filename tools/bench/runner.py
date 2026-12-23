@@ -452,21 +452,21 @@ def _score_full_mode(
                 q_lat_text.append(dt)
                 ok = fid in hit_fids(hits)
                 text_hit += int(ok)
-                fr["text_ok"] = ok
+                fr["text_ok"] = fr.get("text_ok", True) and ok
             for ph in r["decoy_phrases"]:
                 decoy_den += 1
                 hits, dt = call({"text": ph, "limit": 5})
                 q_lat_text.append(dt)
                 ok = len(hits) == 0
                 decoy_pass += int(ok)
-                fr["decoy_ok"] = ok
+                fr["decoy_ok"] = fr.get("decoy_ok", True) and ok
             for ph in r["expected_ocr_phrases"]:
                 ocr_den += 1
                 hits, dt = call({"text": ph, "limit": 5})
                 q_lat_text.append(dt)
                 ok = fid in hit_fids(hits)
                 ocr_hit += int(ok)
-                fr["ocr_ok"] = ok
+                fr["ocr_ok"] = fr.get("ocr_ok", True) and ok
             if r["captured_year"] is not None:
                 year_den += 1
                 hits, dt = call({"year": r["captured_year"], "media": "photo", "limit": 100})

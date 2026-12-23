@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import statistics
 import time
 from pathlib import Path
@@ -62,10 +63,15 @@ def _flatten_comparable(obj: Any, prefix: str = "") -> dict[str, float | bool | 
 
 
 def _direction(metric: str) -> str:
+    if metric.endswith(".corrupt_observed_failures"):
+        return "higher_is_better"
+    if metric.endswith(".expected_corrupt_failures") or metric.endswith(".total_failed"):
+        return "informational"
     lower_better = (
         "latency",
         "_ms",
-        "failures",
+        "unexpected_failures",
+        "non_corrupt_db_errors",
         "walk_errors",
         ".fp",
         ".fn",
@@ -123,6 +129,9 @@ def compare_runs(work_dir: Path | str, baseline_ref: str, candidate_ref: str) ->
             if abs(diff) < 1e-9:
                 status = "unchanged"
                 unchanged += 1
+            elif dir_ == "informational":
+                status = "changed"
+                changed += 1
             elif (dir_ == "higher_is_better" and diff > 0) or (dir_ == "lower_is_better" and diff < 0):
                 status = "improved"
                 improved += 1
@@ -180,6 +189,7 @@ def run_loop(
     work = guard_work_dir(work_dir)
     runs: list[dict[str, Any]] = []
     with timing_coordination_lock(lock_path, wait=wait_lock, timeout_s=lock_timeout_s) as lock_info:
+        load_start = [round(x, 3) for x in os.getloadavg()]
         for idx in range(iterations):
             tag = f"{label}-iter{idx + 1}" if label else f"loop-iter{idx + 1}"
             runs.append(
@@ -194,6 +204,8 @@ def run_loop(
                     _lock_info=lock_info,
                 )
             )
+        load_end = [round(x, 3) for x in os.getloadavg()]
+    timing_coord = dict(lock_info, load_avg_start=load_start, load_avg_end=load_end)
 
     # Extract index_ms series and non-speed snapshots (numbers, bools, status) to verify determinism.
     index_ms_by_key: dict[str, list[float]] = {}
@@ -227,7 +239,7 @@ def run_loop(
         "run_ids": [r["run_id"] for r in runs],
         "accuracy_deterministic": deterministic,
         "originals_unchanged_all": all(r["originals_unchanged"] for r in runs),
-        "timing_coordination": lock_info,
+        "timing_coordination": timing_coord,
         "timing": timing,
         "loop_report_path": str(out_path),
     }

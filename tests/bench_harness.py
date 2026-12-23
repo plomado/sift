@@ -23,7 +23,9 @@ sys.path.insert(0, str(REPO))
 from tools.bench import (
     BenchmarkLockContentionError,
     HARNESS_VERSION,
+    PUBLIC100_MANIFEST,
     guard_work_dir,
+    timing_coordination_lock,
     write_private_json,
 )
 from tools.bench.compare import compare_runs
@@ -48,6 +50,7 @@ def _assert_no_content_leak(stdout_text: str, gt_files: list[dict]) -> None:
     forbidden: list[str] = []
     for rec in gt_files:
         forbidden.extend(rec.get("query_phrases", []))
+        forbidden.extend(rec.get("decoy_phrases", []))
         forbidden.extend(rec.get("expected_ocr_phrases", []))
         if rec.get("visual_prompt"):
             forbidden.append(rec["visual_prompt"])
@@ -132,11 +135,43 @@ def main() -> None:
         ):
             assert ((work / mf).stat().st_mode & 0o777) == 0o600
 
-        # 2b. Freeze-lock protection: overwrite regenerates dev/validation while preserving frozen_eval identically.
+        # 2b. Freeze-lock protection: overwrite preserves frozen_eval; partial lock fails closed; force_unfreeze requires overwrite.
         orig_lock_sha = aud["frozen_eval_lock_sha256"]
         gen2 = generate_corpus(work, validation_salt="unit-val-salt-2026-b", overwrite=True)
         assert gen2["ok"] is True and gen2["frozen_eval_preserved"] is True
         assert gen2["leakage_audit"]["frozen_eval_lock_sha256"] == orig_lock_sha
+
+        try:
+            generate_corpus(work, force_unfreeze_eval=True, overwrite=False)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("force_unfreeze_eval must require overwrite=True")
+
+        ev_gt_path = work / "ground_truth_frozen_eval.json"
+        ev_gt_backup = ev_gt_path.read_text(encoding="utf-8")
+        ev_gt_path.unlink()
+        try:
+            try:
+                generate_corpus(work, overwrite=True)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("Partial frozen_eval state must fail closed without force_unfreeze_eval")
+        finally:
+            write_private_json(ev_gt_path, json.loads(ev_gt_backup))
+
+        # Re-lock explicitly with overwrite=True + force_unfreeze_eval=True and verify unfrozen_regenerated flag.
+        gen_re = generate_corpus(work, validation_salt="unit-val-salt-2026-b", eval_salt="unit-eval-salt-relock", overwrite=True, force_unfreeze_eval=True)
+        assert gen_re["ok"] is True and gen_re["frozen_eval_preserved"] is False
+        assert json.loads((work / "frozen_eval_lock.json").read_text(encoding="utf-8"))["unfrozen_regenerated"] is True
+        orig_lock_sha = gen_re["leakage_audit"]["frozen_eval_lock_sha256"]
+
+        # Verify frozen_eval corrupt files omit the synthetic SIFT_CORRUPT_ marker.
+        ev_recs = json.loads(ev_gt_path.read_text(encoding="utf-8"))["files"]
+        for rec in ev_recs:
+            if rec["expect_corrupt"]:
+                assert b"SIFT_CORRUPT_" not in (work / "corpus" / "frozen_eval" / rec["file_id"]).read_bytes()
 
         # 2c. Validate non-corrupt sample formats across all 3 splits.
         gts = {sp: json.loads((work / f"ground_truth_{sp}.json").read_text(encoding="utf-8")) for sp in SPLITS}
@@ -189,6 +224,7 @@ def main() -> None:
         _assert_no_content_leak(json.dumps(r_dev), gts["dev"]["files"])
         assert r_dev["originals_unchanged"] is True
         assert r_dev["timing_coordination"]["lock_coordinated"] is True
+        assert "load_avg_start" in r_dev["timing_coordination"] and "load_avg_end" in r_dev["timing_coordination"]
         assert "generalization_disclaimer" in r_dev
         d_mode = r_dev["splits"]["dev"]["modes"]["sha-only"]
         assert r_dev["splits"]["dev"]["split_role"] == "development"
@@ -240,10 +276,31 @@ def main() -> None:
         finally:
             holder2.wait(timeout=5)
 
+        holder3 = _spawn_lock_holder(lock_file, hold_seconds=1.5)
+        try:
+            try:
+                run_benchmark(work, split="dev", mode="sha-only", lock_path=lock_file, wait_lock=True, lock_timeout_s=0.15)
+            except BenchmarkLockContentionError:
+                pass
+            else:
+                raise AssertionError("Expected BenchmarkLockContentionError on lock timeout expiry")
+        finally:
+            holder3.terminate()
+            holder3.wait(timeout=5)
+
+        sym_lock = td_path / "sym_bench.lock"
+        sym_lock.symlink_to(lock_file)
+        try:
+            with timing_coordination_lock(sym_lock):
+                raise AssertionError("timing_coordination_lock failed to reject symlink")
+        except ValueError:
+            pass
+
         # 6. Loop determinism + compare deltas + 0o600 artifact checks.
         lp = _run_cli(["loop", "--work-dir", str(work), "--split", "validation", "--mode", "sha-only", "--iterations", "2", "--label", "t-loop"], env)
         assert lp["accuracy_deterministic"] is True and lp["originals_unchanged_all"] is True
         assert lp["timing_coordination"]["lock_coordinated"] is True
+        assert "load_avg_start" in lp["timing_coordination"] and "load_avg_end" in lp["timing_coordination"]
         assert len(lp["run_ids"]) == 2
         cmp_rep = _run_cli(["compare", "--work-dir", str(work), "--baseline", lp["run_ids"][0], "--candidate", lp["run_ids"][1]], env)
         non_speed = {k: v for k, v in cmp_rep["deltas"].items() if ".speed." not in k}
@@ -307,7 +364,7 @@ def main() -> None:
         scmp = compare_runs(work, str(syn_base), str(syn_cand))
         assert scmp["summary_counts"]["regressed"] == 1 and scmp["summary_counts"]["changed"] == 1
 
-        for field, val in (("models_available", False), ("harness_version", "1.0.0"), ("frozen_eval_lock_sha256", "deadbeef")):
+        for field, val in (("models_available", False), ("harness_version", "1.0.0"), ("frozen_eval_lock_sha256", "deadbeef"), ("mode", "sha-only")):
             mm_path = work / f"syn_mm_{field}.json"
             write_private_json(mm_path, dict(base_doc, run_id=f"mm_{field}", **{field: val}))
             try:
@@ -316,6 +373,17 @@ def main() -> None:
                 pass
             else:
                 raise AssertionError(f"compare_runs failed to reject mismatched {field}")
+
+        # corrupt_observed_failures increase is improved (not regressed); total_failed is neutral/changed.
+        f_base = dict(base_doc, run_id="fb1", splits={"frozen_eval": {"modes": {"full": {"failures": {"corrupt_observed_failures": 3, "total_failed": 3, "unexpected_failures": 0}}}}})
+        f_cand = dict(base_doc, run_id="fb2", splits={"frozen_eval": {"modes": {"full": {"failures": {"corrupt_observed_failures": 4, "total_failed": 4, "unexpected_failures": 0}}}}})
+        fb1, fb2 = work / "fb1.json", work / "fb2.json"
+        write_private_json(fb1, f_base)
+        write_private_json(fb2, f_cand)
+        fcmp = compare_runs(work, str(fb1), str(fb2))
+        assert fcmp["deltas"]["frozen_eval.modes.full.failures.corrupt_observed_failures"]["status"] == "improved"
+        assert fcmp["deltas"]["frozen_eval.modes.full.failures.total_failed"]["status"] == "changed"
+        assert fcmp["deltas"]["frozen_eval.modes.full.failures.unexpected_failures"]["status"] == "unchanged"
 
         # 8. audit_leakage catches disk hash mismatch, decoy overlap, and frozen_eval_lock tampering.
         tamper = work / "corpus" / "dev" / gts["dev"]["files"][0]["file_id"]
@@ -347,6 +415,40 @@ def main() -> None:
         finally:
             write_private_json(lock_path, json.loads(orig_lock_text))
         assert lock_aud["passed"] is False and lock_aud["frozen_eval_lock_valid"] is False
+
+        # Stray subdirectory inside split dir fails audit_leakage.
+        stray_dir = work / "corpus" / "validation" / "stray_subdir"
+        stray_dir.mkdir()
+        try:
+            dir_aud = audit_leakage(work)
+        finally:
+            stray_dir.rmdir()
+        assert dir_aud["passed"] is False and dir_aud["unexpected_entries_found"] == 1
+
+        # Child symlink inside split dir fails audit_leakage.
+        stray_sym = work / "corpus" / "dev" / "stray_link"
+        stray_sym.symlink_to(tamper)
+        try:
+            sym_aud = audit_leakage(work)
+        finally:
+            stray_sym.unlink()
+        assert sym_aud["passed"] is False and sym_aud["symlinks_found"] == 1
+
+        # public100.json SHA overlap & layout_family overlap fail audit_leakage.
+        pub_sample = next(r["sha256"] for r in json.loads(PUBLIC100_MANIFEST.read_text(encoding="utf-8")) if r.get("sha256"))
+        dev_lay = gts["dev"]["files"][0]["layout_family"]
+        orig_ev_text = ev_gt_path.read_text(encoding="utf-8")
+        ev_tampered = json.loads(orig_ev_text)
+        ev_tampered["files"][0]["sha256"] = pub_sample
+        ev_tampered["files"][0]["layout_family"] = dev_lay
+        write_private_json(ev_gt_path, ev_tampered)
+        try:
+            ov_aud = audit_leakage(work)
+        finally:
+            write_private_json(ev_gt_path, json.loads(orig_ev_text))
+        assert ov_aud["passed"] is False
+        assert ov_aud["overlaps"]["sha_public100"] == 1
+        assert ov_aud["overlaps"]["frozen_eval_vs_dev_val_layout_family"] == 1
 
         # 9. inspect-capabilities reports 3-way counts, roles, and generalization disclaimer.
         caps = _run_cli(["inspect-capabilities"], env)

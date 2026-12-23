@@ -1,4 +1,4 @@
-"""CLI entry point for the reusable Sift 250-file benchmark harness (non-content output only)."""
+"""CLI entry point for the reusable Sift 350-file benchmark harness (v2.0.0, non-content output only)."""
 
 from __future__ import annotations
 
