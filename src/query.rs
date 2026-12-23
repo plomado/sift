@@ -427,27 +427,7 @@ fn search_inner(
         hits = group_hits_by_file(hits);
     }
     let historical_only_matches = if !include_historical {
-        let has_hist = if has_table(c, "observations") {
-            scalar(
-                c,
-                "SELECT EXISTS(SELECT 1 FROM observations WHERE status='historical')",
-            )? == 1
-        } else {
-            scalar(
-                c,
-                "SELECT EXISTS(SELECT 1 FROM files WHERE present=0 AND error IS NULL AND hash IS NOT NULL)",
-            )? == 1
-        };
-        if has_hist {
-            let mut all_hits = select(c, q, &vector, None, None, true)?;
-            all_hits.retain(|h| h["asset_state"] == "lost");
-            if group_by_file {
-                all_hits = group_hits_by_file(all_hits);
-            }
-            all_hits.len()
-        } else {
-            0
-        }
+        count_lost_only_matches(c, q, &vector, group_by_file)?
     } else {
         0
     };
@@ -1667,14 +1647,8 @@ fn strip_control(s: &str) -> String {
 }
 
 fn fmt_date_prefix(ts: Option<&str>) -> Option<String> {
-    let s = ts?.trim();
-    if s.len() >= 10 {
-        Some(strip_control(&s[..10]))
-    } else if !s.is_empty() {
-        Some(strip_control(s))
-    } else {
-        None
-    }
+    let cleaned = strip_control(ts?.trim());
+    (!cleaned.is_empty()).then(|| cleaned.chars().take(10).collect())
 }
 
 fn format_hit_locations(h: &Value) -> Vec<String> {
@@ -2272,6 +2246,115 @@ pub fn format_asset_human(res: &Value) -> String {
     lines.join("\n") + "\n"
 }
 
+fn count_lost_only_matches(
+    c: &Connection,
+    q: &Search,
+    vec: &[f32],
+    group_by_file: bool,
+) -> Result<usize> {
+    let has_obs = has_table(c, "observations");
+    let lost_exists: i64 = if has_obs {
+        c.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM observations o
+                WHERE o.status='historical'
+                  AND (?1 IS NULL OR o.alias=?1)
+                  AND NOT EXISTS(
+                      SELECT 1 FROM observations cur
+                      WHERE cur.hash=o.hash AND cur.status='current' AND (?1 IS NULL OR cur.alias=?1)
+                  )
+            )",
+            [&q.source],
+            |r| r.get(0),
+        )?
+    } else {
+        c.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM files f
+                WHERE f.present=0 AND f.error IS NULL AND f.hash IS NOT NULL
+                  AND (?1 IS NULL OR f.alias=?1)
+                  AND NOT EXISTS(
+                      SELECT 1 FROM files cur
+                      WHERE cur.hash=f.hash AND cur.present=1 AND cur.error IS NULL AND (?1 IS NULL OR cur.alias=?1)
+                  )
+            )",
+            [&q.source],
+            |r| r.get(0),
+        )?
+    };
+    if lost_exists == 0 {
+        return Ok(0);
+    }
+    let phrase = q.text.as_deref().map(|raw| build_fts_query(raw).0);
+    let restriction = if phrase.is_some() {
+        "words MATCH ?1"
+    } else {
+        "?1 IS NULL"
+    };
+    let has_plugin_cols = c.prepare("SELECT plugin_id FROM segments LIMIT 0").is_ok();
+    let plugin_filter = if has_plugin_cols {
+        "(?7 IS NULL OR s.plugin_id=?7)"
+    } else {
+        "?7 IS NULL"
+    };
+    let lost_filter = if has_obs {
+        "EXISTS(SELECT 1 FROM observations o WHERE o.hash=a.hash AND o.status='historical' AND (?8 IS NULL OR o.alias=?8))
+         AND NOT EXISTS(SELECT 1 FROM observations cur WHERE cur.hash=a.hash AND cur.status='current' AND (?8 IS NULL OR cur.alias=?8))"
+    } else {
+        "EXISTS(SELECT 1 FROM files f WHERE f.hash=a.hash AND f.present=0 AND f.error IS NULL AND (?8 IS NULL OR f.alias=?8))
+         AND NOT EXISTS(SELECT 1 FROM files cur WHERE cur.hash=a.hash AND cur.present=1 AND cur.error IS NULL AND (?8 IS NULL OR cur.alias=?8))"
+    };
+    let sql = format!(
+        "SELECT a.hash, a.lat, a.lon, s.vector
+         FROM words JOIN segments s ON s.id=words.rowid JOIN assets a ON a.hash=s.hash
+         WHERE {restriction}
+           AND (?2 IS NULL OR a.media=?2)
+           AND (?3 IS NULL OR substr(a.captured,1,4)=?3)
+           AND (?4 IS NULL OR substr(a.captured,1,10)>=?4)
+           AND (?5 IS NULL OR substr(a.captured,1,10)<?5)
+           AND (?6 IS NULL OR EXISTS(SELECT 1 FROM json_each(s.kinds) WHERE value=?6))
+           AND {plugin_filter}
+           AND {lost_filter}"
+    );
+    let mut st = c.prepare(&sql)?;
+    let mut rows = st.query(params![
+        phrase,
+        q.media,
+        q.year.map(|y| format!("{y:04}")),
+        q.from,
+        q.until,
+        q.kind,
+        q.plugin,
+        q.source
+    ])?;
+    let mut count = 0usize;
+    let mut seen_hashes = std::collections::HashSet::<String>::new();
+    while let Some(r) = rows.next()? {
+        if let Some(n) = &q.near {
+            match (r.get::<_, Option<f64>>(1)?, r.get::<_, Option<f64>>(2)?) {
+                (Some(lat), Some(lon)) if km(lat, lon, n.lat, n.lon) <= n.km => {}
+                _ => continue,
+            }
+        }
+        if !vec.is_empty() {
+            let Some(bytes) = r.get::<_, Option<Vec<u8>>>(3)? else {
+                continue;
+            };
+            if bytes.len() != 4 * vec.len() {
+                continue;
+            }
+        }
+        if group_by_file {
+            if seen_hashes.insert(r.get::<_, String>(0)?) {
+                count += 1;
+            }
+        } else {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 fn select(
     c: &Connection,
     q: &Search,
@@ -2284,7 +2367,7 @@ fn select(
     let has_obs = has_table(c, "observations");
     let mut refs = std::collections::HashMap::<String, Vec<Value>>::new();
     let mut hist_refs = std::collections::HashMap::<String, Vec<Value>>::new();
-    if has_obs {
+    if !include_historical && has_obs {
         let mut hstmt = c.prepare(
             "SELECT o.hash, o.alias, o.path, o.last_seen FROM observations o
              WHERE o.status='historical' AND (?1 IS NULL OR o.alias=?1)
@@ -2616,21 +2699,22 @@ fn select(
         }
         reason_parts.push(seg_plugin_ver.clone());
         let match_reason = reason_parts.join(" · ");
+        let current_count = paths
+            .iter()
+            .filter(|p| p["observation_status"].as_str().unwrap_or("current") == "current")
+            .count();
         let asset_state = if paths.iter().any(|p| {
             p["observation_status"].as_str().unwrap_or("current") == "current"
                 && p["available"].as_bool() == Some(true)
         }) {
             "available"
-        } else if paths
-            .iter()
-            .any(|p| p["observation_status"].as_str().unwrap_or("current") == "current")
-        {
+        } else if current_count > 0 {
             "offline"
         } else {
             "lost"
         };
         let mut data = json!({"hit_id":hit,"asset_id":hash,"segment_id":hit,"media":r.get::<_,String>(1)?,"sources":paths,
-             "asset_state":asset_state,"locations_count":paths.len(),
+             "asset_state":asset_state,"locations_count":current_count,
              "captured_at":captured,"kinds":kinds,"locator":loc,"jump":jump,"match_reason":match_reason,
              "matched_excerpt":matched_snip.chars().take(360).collect::<String>(),"score":score_type.map(|_| round3(score)),"score_type":score_type,
              "plugin_id":seg_plugin_id,"plugin_version":seg_plugin_ver,"evidence":ev});
@@ -2770,6 +2854,18 @@ mod tests {
             vec!["284.50", "1250.00"]
         );
         assert_eq!(strip_control("a\x1b[31mb\n"), "a[31mb");
+        assert_eq!(
+            fmt_date_prefix(Some("2026-12-23T01:02:03Z")),
+            Some("2026-12-23".into())
+        );
+        assert_eq!(
+            fmt_date_prefix(Some("hélloééééé")),
+            Some("hélloééééé".into())
+        );
+        assert_eq!(
+            fmt_date_prefix(Some("2026\x1b-12-23T00")),
+            Some("2026-12-23".into())
+        );
         assert_eq!(
             build_jump_target("a.pdf", &json!({"type":"page","page":3})),
             "a.pdf#page=3"
