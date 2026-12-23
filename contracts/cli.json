@@ -191,6 +191,7 @@
         "--fields <CSV>",
         "--contact-sheet <OUT_PNG>",
         "--include-historical",
+        "--group-by-file",
         "--human"
       ],
       "compact_fields": [
@@ -219,6 +220,8 @@
         "total_candidate",
         "gps",
         "has_vector",
+        "matched_segments",
+        "other_matches",
         "locator"
       ],
       "output": "json by default, text with --human (unless --json)"
@@ -227,15 +230,15 @@
       "name": "inspect",
       "needs_catalog": true,
       "summary": "Return full evidence, resolved paths, current/historical locations, attributes, and vector availability",
-      "args": ["<HIT_ID>"],
-      "output": "json"
+      "args": ["<HIT_ID>", "--human"],
+      "output": "json by default, text with --human (unless --json)"
     },
     {
       "name": "asset",
       "needs_catalog": true,
       "summary": "Look up content fingerprint by SHA-256 (or 8+ hex prefix) with attributes, current/historical locations, and segments",
-      "args": ["<SHA256_OR_PREFIX>"],
-      "output": "json"
+      "args": ["<SHA256_OR_PREFIX>", "--human"],
+      "output": "json by default, text with --human (unless --json)"
     },
     {
       "name": "why",

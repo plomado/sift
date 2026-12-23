@@ -42,12 +42,14 @@ INDEX (explicit folder or --file; safe to resume; partial scans never prune)
 SEARCH (compact output saves tokens)
   sift --home <STATE> search --visual "Christmas tree" --fields id,media,date,score,path --limit 12
   sift --home <STATE> search --text "total" --kind receipt --year 2024 --fields id,date,total_candidate,path
+  sift --home <STATE> search --text "lease" --group-by-file --human
   sift --home <STATE> search --text "lease" --include-historical --fields id,media,path
-  Filters: --text --visual --theme --kind --media --source --year --from --until --near LAT,LON,KM --limit 1..100 --cursor --include-historical --contact-sheet <OUT_PNG>
+  Filters: --text --visual --theme --kind --media --source --plugin --year --from --until --near LAT,LON,KM --limit 1..100 --cursor --include-historical --group-by-file --human --contact-sheet <OUT_PNG>
+  Natural queries: unquoted cardinals (0..99, compounds), ordinals (1st..12th), and month abbrevs expand safely; quoted "..." stays literal.
 
 INSPECT BY HIT OR SHA & VISUAL REVIEW
-  sift --home <STATE> asset <SHA256_OR_PREFIX>             Attributes + current/historical locations
-  sift --home <STATE> inspect <HIT_ID>                     Evidence + locations + attributes + has_vector
+  sift --home <STATE> asset <SHA256_OR_PREFIX> [--human]    Attributes + current/historical locations
+  sift --home <STATE> inspect <HIT_ID> [--human]            Evidence + locations + attributes + has_vector
   sift --home <STATE> similar <HIT_ID> --limit 10          Visual neighbors (no worker startup)
   sift --home <STATE> nearby <HIT_ID> --seconds 60         Adjacent frames or capture times
   sift --home <STATE> contact-sheet --ids ID1,ID2 --out <OUT_PNG> [--cols 6] [--thumb 240]

@@ -160,7 +160,7 @@ def main() -> None:
         if models_dir:
             assert new_vec == orig_vec, "existing CLIP vector must be preserved byte-for-byte across OCR upgrade!"
         ocr_vers = {r[0] for r in con.execute("SELECT plugin_version FROM asset_attributes WHERE attribute='ocr' AND status='populated'")}
-        assert ocr_vers == {"ocr/1.2.0"}, ocr_vers
+        assert ocr_vers == {"ocr/1.3.0"}, ocr_vers
         con.close()
 
         # 5. External process plugin lifecycle: v1.0.0 -> search --plugin -> v2.0.0 selective upgrade
@@ -208,6 +208,11 @@ def main() -> None:
         assert rc == 0, err
         st2 = json.loads(out)
         assert [p["id"] for p in st2["plugins"]] == ["ext_tagger"] and st2["plugins"][0]["stale_assets"] == 4
+        rc, out_sh, err_sh = _run(
+            [sift_bin, "--home", str(home), "--plugin-dir", str(pdir), "plugins", "--stale", "--human"],
+            env=no_models_env,
+        )
+        assert rc == 0 and "[stored: ext_tagger/1.0.0 (4)]" in out_sh and "--source t" in out_sh and "--plugin-dir" in out_sh, f"bad stale human: {out_sh} {err_sh}"
 
         rc, out, err = _run(
             [sift_bin, "--home", str(home), "--plugin-dir", str(pdir), "index", "--source", "t", "--root", str(src), *idx_flags],
@@ -253,7 +258,40 @@ def main() -> None:
         assert rc == 0, err
         asset_j = json.loads(out)
         assert len(asset_j["plugin_records"]) >= 1
-        assert asset_j["attributes"]["details"]["ocr"]["plugin_version"] == "ocr/1.2.0"
+        assert asset_j["attributes"]["details"]["ocr"]["plugin_version"] == "ocr/1.3.0"
+        # Phase 4: --group-by-file collapses multi-page PDF hits (CLI + --fields + batch) & --human on inspect/asset
+        rc, g_out, g_err = _run(
+            [sift_bin, "--home", str(home), "search", "--text", "alpha beta", "--group-by-file", "--fields", "id,path,matched_segments,other_matches"],
+            env=no_models_env,
+        )
+        assert rc == 0, g_err
+        g_j = json.loads(g_out)
+        assert g_j["total"] == 2, g_j
+        hb_row = [r for r in g_j["results"] if r[1] == "handbook.pdf"]
+        assert len(hb_row) == 1 and hb_row[0][2] == 2 and "#page=" in str(hb_row[0][3]), hb_row
+        rc, gh_out, _ = _run(
+            [sift_bin, "--home", str(home), "search", "--text", "alpha beta", "--group-by-file", "--human"],
+            env=no_models_env,
+        )
+        assert rc == 0 and "also matched:" in gh_out, gh_out
+        rc, ah_out, _ = _run([sift_bin, "--home", str(home), "asset", photo_sha[:12], "--human"], env=no_models_env)
+        assert rc == 0 and "Plugins on this asset:" in ah_out and "ocr/1.3.0" in ah_out, ah_out
+        top_hit_id = g_j["results"][0][0]
+        rc, ih_out, _ = _run([sift_bin, "--home", str(home), "inspect", top_hit_id, "--human"], env=no_models_env)
+        assert rc == 0 and "Indexed records" in ih_out, ih_out
+        # Batch group_by_file support
+        batch_in = json.dumps({"id": "g1", "op": "search", "text": "alpha beta", "group_by_file": True, "fields": "id,path,matched_segments"}) + "\n"
+        p_b = subprocess.run([sift_bin, "--home", str(home), "batch", "--input", "-"], input=batch_in, capture_output=True, text=True, env=no_models_env, timeout=30)
+        assert p_b.returncode == 0, p_b.stderr
+        b_res = json.loads(p_b.stdout.splitlines()[0])
+        assert b_res["ok"] is True and b_res["result"]["total"] == 2, b_res
+        # Phase 4: spelled-number, ordinal, and month-abbrev natural queries (+ literal quote check)
+        rc, m_out, _ = _run([sift_bin, "--home", str(home), "search", "--text", "meridian dec 19", "--fields", "id,page,path"], env=no_models_env)
+        assert rc == 0 and json.loads(m_out)["total"] == 1 and json.loads(m_out)["results"][0][1] == 2, m_out
+        rc, n_out, _ = _run([sift_bin, "--home", str(home), "search", "--text", "meridian december nineteen", "--fields", "id,page,path"], env=no_models_env)
+        assert rc == 0 and json.loads(n_out)["total"] == 1 and json.loads(n_out)["results"][0][1] == 2, n_out
+        rc, q_lit, _ = _run([sift_bin, "--home", str(home), "search", "--text", '"dec nineteen"', "--fields", "id,path"], env=no_models_env)
+        assert rc == 0 and json.loads(q_lit)["total"] == 0, q_lit
 
         # 7. Security refusals: world-writable, symlink, overlapping source root
         bad_dir = root / "bad_plugins"
@@ -466,6 +504,34 @@ def main() -> None:
         assert rc == 0 and json.loads(out)["plugins_run"] == {"audio_transcript": 1}, f"opt-in tx failed: {rc} {out} {err}"
         rc, tx_h, _ = _run([sift_bin, "--home", str(p3_home), "search", "--text", "circuit 14", "--human"], env=no_models_env)
         assert rc == 0 and "budget_q4.csv#t=6.5s" in tx_h and "audio_transcript/0.1.0-probation" in tx_h, tx_h
+        # Phase 4: spelled-number query matches spoken transcript digits!
+        rc, tx_sp, _ = _run([sift_bin, "--home", str(p3_home), "search", "--text", "circuit fourteen", "--human"], env=no_models_env)
+        assert rc == 0 and "budget_q4.csv#t=6.5s" in tx_sp and "audio_transcript/0.1.0-probation" in tx_sp, tx_sp
+
+        # Phase 4 regression: scanned PDF indexed WITHOUT --ocr first, then re-indexed WITH --ocr must retain new OCR text;
+        # comma-formatted currency ($1,840.00 <-> 1840.00) must match both ways without expanding bare 4-digit years (2025).
+        p4_src = root / "p4_src"
+        p4_home = root / "p4_home"
+        p4_src.mkdir(mode=0o700)
+        p4_home.mkdir(mode=0o700)
+        scan_im = Image.new("RGB", (1275, 1650), (252, 250, 245))
+        sdr = ImageDraw.Draw(scan_im)
+        for idx, ln in enumerate(["FICTIONAL ELECTRIC", "INVOICE #4092", "Date: 2025", "TOTAL DUE: $1,840.00"]):
+            sdr.text((90, 120 + idx * 60), ln, fill=(20, 20, 20), font=_font(32))
+        scan_pdf = p4_src / "scanned_inv.pdf"
+        scan_im.save(scan_pdf, "PDF", resolution=150.0)
+        (p4_src / "ledger.csv").write_text("vendor,amount,year\nFictional Electric,1840.00,2025\n", encoding="utf-8")
+
+        rc, out, err = _run([sift_bin, "--home", str(p4_home), "index", "--source", "p4", "--root", str(p4_src)], env=no_models_env)
+        assert rc == 0, f"p4 no-ocr index failed: {rc} {out} {err}"
+        rc, out, err = _run([sift_bin, "--home", str(p4_home), "index", "--source", "p4", "--root", str(p4_src), "--ocr"], env=no_models_env)
+        assert rc == 0, f"p4 ocr upgrade failed: {rc} {out} {err}"
+        rc, m1, _ = _run([sift_bin, "--home", str(p4_home), "search", "--text", "1840.00", "--fields", "id,path"], env=no_models_env)
+        assert rc == 0 and {r[1] for r in json.loads(m1)["results"]} == {"scanned_inv.pdf", "ledger.csv"}, m1
+        rc, m2, _ = _run([sift_bin, "--home", str(p4_home), "search", "--text", "$1,840.00", "--fields", "id,path"], env=no_models_env)
+        assert rc == 0 and {r[1] for r in json.loads(m2)["results"]} == {"scanned_inv.pdf", "ledger.csv"}, m2
+        rc, m3, _ = _run([sift_bin, "--home", str(p4_home), "search", "--text", "2025", "--fields", "id,path"], env=no_models_env)
+        assert rc == 0 and {r[1] for r in json.loads(m3)["results"]} == {"scanned_inv.pdf", "ledger.csv"}, m3
 
         # 10. Originals untouched
         for name, old_sha in orig_hashes.items():

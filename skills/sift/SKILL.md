@@ -56,12 +56,12 @@ sift --home <SHARE_SUBDIR> --work-dir <LOCAL_0700> logs --live --level info --li
 
 ```bash
 sift --home <STATE> search --visual "Christmas tree" --fields id,media,date,score,at_s,path --limit 12
-sift --home <STATE> search --text "meridian december 19" --human
+sift --home <STATE> search --text "meridian december 19" --group-by-file --human
 sift --home <STATE> search --text "meridian december 19" --fields id,media,jump,match_reason,plugin,path
 sift --home <STATE> search --text "\"exact phrase\"" --plugin dept_tagger --fields id,media,path
 sift --home <STATE> search --text "lease" --include-historical --fields id,media,path
-sift --home <STATE> asset <SHA256_OR_PREFIX>
-sift --home <STATE> inspect <HIT_ID>
+sift --home <STATE> asset <SHA256_OR_PREFIX> [--human]
+sift --home <STATE> inspect <HIT_ID> [--human]
 sift --home <STATE> search --theme "winter morning" --limit 36 --contact-sheet /tmp/sheet.png
 sift --home <STATE> contact-sheet --ids ID1,ID2 --out /tmp/grid.png [--cols 6] [--thumb 240]
 sift --home <STATE> similar <HIT_ID> --limit 10 --fields id,media,date,score,path

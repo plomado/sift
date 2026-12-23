@@ -1199,10 +1199,25 @@ fn save_builtin_with_preservation(
         let id = format!("{:x}", Sha256::digest(format!("{hash}/{loc}")));
         let prev_seg = preserved.get(&loc);
         let new_method = part["method"].as_str().unwrap_or("metadata");
+        let new_text = part["text"].as_str().unwrap_or("");
+        // Preserve sibling text unless this segment was just upgraded by OCR over an empty/hybrid native_text page.
         let keep_prev_text = match prev_seg {
             Some(ps) if ps.method == "ocr" && !ran_ocr => true,
-            Some(ps) if ps.method == "native_text" && !ran_native => true,
+            Some(ps) if ps.method == "native_text" && !ran_native && new_method != "ocr" => true,
             _ => false,
+        };
+        let merged_hybrid_text: Option<String> = if !keep_prev_text
+            && ran_ocr
+            && new_method == "ocr"
+            && prev_seg.is_some_and(|ps| {
+                ps.method == "native_text"
+                    && !ps.text.trim().is_empty()
+                    && !new_text.contains(ps.text.trim())
+            }) {
+            let ps_txt = prev_seg.unwrap().text.trim();
+            Some(format!("{ps_txt}\n{new_text}"))
+        } else {
+            None
         };
         let (final_text, final_kinds, final_method, final_evidence, seg_pid, seg_pver) =
             if keep_prev_text {
@@ -1220,9 +1235,31 @@ fn save_builtin_with_preservation(
                 } else {
                     ps.plugin_version.clone()
                 };
+                // If a selective OCR upgrade discovered doc-level legal/invoice kind, union it onto kept pages.
+                let merged_kinds = if ran_ocr {
+                    let mut ks: Vec<String> = serde_json::from_str::<Vec<String>>(&ps.kinds)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|k| k != "unknown")
+                        .collect();
+                    if let Some(new_ks) = part["kinds"].as_array() {
+                        for nk in new_ks.iter().filter_map(Value::as_str) {
+                            if (nk == "legal" || nk == "invoice") && !ks.iter().any(|x| x == nk) {
+                                ks.push(nk.to_string());
+                            }
+                        }
+                    }
+                    if ks.is_empty() {
+                        ps.kinds.clone()
+                    } else {
+                        serde_json::to_string(&ks).unwrap_or_else(|_| ps.kinds.clone())
+                    }
+                } else {
+                    ps.kinds.clone()
+                };
                 (
                     ps.text.as_str(),
-                    ps.kinds.clone(),
+                    merged_kinds,
                     ps.method.clone(),
                     ps.evidence.clone(),
                     pid,
@@ -1239,8 +1276,9 @@ fn save_builtin_with_preservation(
                     .active_version(&pid)
                     .unwrap_or("unknown")
                     .to_string();
+                let txt = merged_hybrid_text.as_deref().unwrap_or(new_text);
                 (
-                    part["text"].as_str().unwrap_or(""),
+                    txt,
                     part["kinds"].to_string(),
                     new_method.to_string(),
                     part["evidence"].to_string(),

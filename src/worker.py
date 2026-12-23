@@ -118,12 +118,50 @@ def ocr_pass(im, layout, *, invert=False, enhance=False):
     return p.stdout.decode(errors="replace")
 
 
+def _has_dark_ink(im):
+    gray = ImageOps.grayscale(im)
+    lo, hi = gray.getextrema()
+    if hi - lo < 40 or lo > 170:
+        return False
+    # Use NEAREST so thin scanned text strokes aren't antialiased above threshold.
+    thumb = gray.resize((64, 64), Image.Resampling.NEAREST)
+    dark = sum(1 for p in thumb.getdata() if p <= 200)
+    return dark >= 4
+
+
+def _looks_like_light_document(im):
+    gray = ImageOps.grayscale(im)
+    lo, hi = gray.getextrema()
+    if hi - lo < 40 or lo > 170:
+        return False
+    thumb = gray.resize((64, 64), Image.Resampling.NEAREST)
+    pixels = list(thumb.getdata())
+    n = len(pixels)
+    light = sum(1 for p in pixels if p >= 210)
+    dark = sum(1 for p in pixels if p <= 200)
+    return (light / n) >= 0.65 and 0.001 <= (dark / n) <= 0.45
+
+
+def _ocr_word_score(text):
+    return len(re.findall(r"\b[A-Za-z]{3,}\b", text))
+
+
 def _ocr_signal_score(text):
     kinds, ev = classify(text)
     has_kind = 1 if any(k != "unknown" for k in kinds) else 0
     has_total = 1 if any(e.get("field") == "total_candidate" for e in ev) else 0
     alnum = sum(ch.isalnum() for ch in text)
     return (has_kind, has_total, min(alnum, 2000))
+
+
+def _is_financial_text(text):
+    return bool(
+        re.search(
+            r"\b(cash|total|invoice|receipt|subtotal|sub-total|tendered|amount|rounding|charged|balance|statement|levy|paid)\b",
+            text,
+            re.I,
+        )
+    )
 
 
 def recognize(im):
@@ -138,17 +176,27 @@ def recognize(im):
         return alt_txt if _ocr_signal_score(alt_txt) > _ocr_signal_score(best_txt) else best_txt
 
     # Preserve fast baseline selection on light backgrounds: sparse mode first, then raw block mode on financial scans.
-    sparse = ocr_pass(im, "11")
-    financial = bool(
-        re.search(
-            r"\b(cash|total|invoice|receipt|subtotal|sub-total|tendered|amount|rounding|charged|balance|statement|levy|paid)\b",
-            sparse,
-            re.I,
-        )
-    )
+    work_im = im
+    sparse = ocr_pass(work_im, "11")
+    # Rotated-scan recovery: only on light document-like pages when baseline OCR is sparse/garbled.
+    base_words = _ocr_word_score(sparse)
+    base_alnum = sum(ch.isalnum() for ch in sparse)
+    if (base_alnum < 15 or base_words < 3) and _looks_like_light_document(work_im):
+        best_rot = (base_words, sparse, work_im)
+        for deg in (90, 180, 270):
+            rot_im = im.rotate(deg, expand=True)
+            rot_txt = ocr_pass(rot_im, "11")
+            rot_words = _ocr_word_score(rot_txt)
+            if rot_words >= 4 and (rot_words > best_rot[0] + 2 or rot_words >= max(4, best_rot[0] * 2)):
+                best_rot = (rot_words, rot_txt, rot_im)
+        if best_rot[2] is not work_im:
+            sparse = best_rot[1]
+            work_im = best_rot[2]
+
+    financial = _is_financial_text(sparse)
     chosen = sparse
     if financial:
-        block = ocr_pass(im, "6")
+        block = ocr_pass(work_im, "6")
         b_kinds, _ = classify(block)
         s_kinds, _ = classify(sparse)
         if "receipt" in b_kinds or ("receipt" not in s_kinds and "invoice" in b_kinds):
@@ -157,7 +205,7 @@ def recognize(im):
     c_score = _ocr_signal_score(chosen)
     if financial and c_score[1] == 0:
         for layout in ("6", "4"):
-            cand = ocr_pass(im, layout, enhance=True)
+            cand = ocr_pass(work_im, layout, enhance=True)
             sc = _ocr_signal_score(cand)
             if sc[:2] > c_score[:2]:
                 chosen = cand
@@ -1011,21 +1059,36 @@ def extract(path, media, ocr, embed, stride, native_text=True):
         try:
             if len(doc) > 300:
                 raise ValueError("page_limit")
+            combined_texts = []
             for n in range(len(doc)):
                 page = doc[n]
                 raw_text = page.get_textpage().get_text_range() if (native_text or ocr) else ""
+                raw_stripped = raw_text.strip()
                 text = raw_text if native_text else ""
                 method = "native_text" if native_text else "metadata"
-                if not raw_text.strip() and ocr:
+                # OCR empty scanned pages AND hybrid Bates-stamped pages (tiny native header/footer < 80 chars).
+                if ocr and len(raw_stripped) < 80:
                     scale = min(2.5, 2200 / max(page.get_size()))
-                    text = recognize(page.render(scale=scale).to_pil())
-                    method = "ocr"
+                    rendered = page.render(scale=scale).to_pil()
+                    if _has_dark_ink(rendered):
+                        ocr_text = recognize(rendered)
+                        ocr_stripped = ocr_text.strip()
+                        if not raw_stripped and ocr_stripped:
+                            text = ocr_text
+                            method = "ocr"
+                        elif raw_stripped and len(ocr_stripped) > len(raw_stripped) + 20:
+                            text = f"{raw_stripped}\n{ocr_stripped}" if native_text else ocr_text
+                            method = "ocr"
+                combined_for_cls = text if (text.strip() and raw_stripped not in text) else (
+                    f"{raw_stripped}\n{text}" if (raw_stripped and text.strip() and method == "ocr" and not native_text) else (text or raw_text)
+                )
+                combined_texts.append(combined_for_cls)
                 parts.append(segment(dict(type="page", page=n + 1), text, method))
                 page.close()
         finally:
             doc.close()
         if len(parts) > 1:
-            combined = "\n\n".join(p["text"] for p in parts if p["text"].strip())
+            combined = "\n\n".join(t for t in combined_texts if t.strip())
             if combined.strip():
                 doc_kinds, doc_ev = classify(combined)
                 existing_kinds = {k for p in parts for k in p["kinds"] if k != "unknown"}
@@ -1033,9 +1096,16 @@ def extract(path, media, ocr, embed, stride, native_text=True):
                 if len(parts) <= 4 and "legal" not in doc_kinds and "legal" not in existing_kinds:
                     allowed_doc_kinds.add("invoice")
                 new_kinds = [k for k in doc_kinds if k in allowed_doc_kinds and k not in existing_kinds]
-                if new_kinds:
-                    merged = [k for k in parts[0]["kinds"] if k != "unknown"] + new_kinds
-                    parts[0]["kinds"] = merged
+                # Propagate doc-level legal/invoice kind to all non-empty pages (even if one page already had it; never receipt).
+                prop_kinds = [k for k in ("legal", "invoice") if k in allowed_doc_kinds and (k in doc_kinds or k in existing_kinds)]
+                if prop_kinds:
+                    targets = [p for p, ct in zip(parts, combined_texts) if ct.strip()] or [parts[0]]
+                    for p in targets:
+                        cur = [k for k in p["kinds"] if k != "unknown"]
+                        for nk in prop_kinds:
+                            if nk not in cur:
+                                cur.append(nk)
+                        p["kinds"] = cur or ["unknown"]
                 existing_ev = {(e.get("field"), json.dumps(e.get("value"), sort_keys=True)) for p in parts for e in p["evidence"]}
                 for e in doc_ev:
                     if e.get("field") != "kind" or e.get("value") not in new_kinds:
@@ -1044,6 +1114,32 @@ def extract(path, media, ocr, embed, stride, native_text=True):
                     if sig not in existing_ev:
                         parts[0]["evidence"].append(e)
                         existing_ev.add(sig)
+                # For multi-page invoices (<=4 pages, non-legal), propagate doc-level total_candidate to the page containing it.
+                has_any_total = any(
+                    e.get("field") == "total_candidate" for p in parts for e in p["evidence"]
+                )
+                is_mp_invoice = (
+                    len(parts) <= 4
+                    and "legal" not in doc_kinds
+                    and "legal" not in existing_kinds
+                    and ("invoice" in doc_kinds or "invoice" in existing_kinds)
+                )
+                if is_mp_invoice and not has_any_total:
+                    for e in doc_ev:
+                        if e.get("field") != "total_candidate":
+                            continue
+                        dec = (e.get("value") or {}).get("decimal", "")
+                        target_page = parts[0]
+                        if dec:
+                            dec_clean = dec.replace(",", "")
+                            for p, ct in zip(parts, combined_texts):
+                                if dec_clean in ct.replace(",", ""):
+                                    target_page = p
+                                    break
+                        sig = (e.get("field"), json.dumps(e.get("value"), sort_keys=True))
+                        if sig not in existing_ev:
+                            target_page["evidence"].append(e)
+                            existing_ev.add(sig)
     elif path.suffix.lower() == ".docx":
         from docx import Document
 

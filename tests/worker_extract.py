@@ -426,6 +426,105 @@ def main() -> None:
         tgz_meta = [e["value"] for e in tgz_r["parts"][0]["evidence"] if e["field"] == "archive_meta"]
         check("tgz_streaming_symlink_counted", "TGZMEM7.txt" in tgz_r["parts"][0]["text"] and tgz_meta and tgz_meta[0]["symlink_members"] == 1 and not (td_path / "dir" / "link_out").exists(), f"meta={tgz_meta}")
 
+        # 7. Phase 4 messy PDFs: hybrid Bates-stamped scan, 90-deg rotated scan, multi-page legal/invoice propagation.
+        def _build_pdf(pages_spec, out_path):
+            import io as _pio
+            objs = []
+            def _add(b):
+                objs.append(b)
+                return len(objs)
+            fid = _add(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+            pp = _add(b"")
+            pids = []
+            esc = lambda s: s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+            for spec in pages_spec:
+                pw, ph = 612, 792
+                res, cparts = [], []
+                if spec.get("image") is not None:
+                    im = spec["image"]
+                    buf = _pio.BytesIO()
+                    im.save(buf, format="JPEG", quality=88)
+                    jpg = buf.getvalue()
+                    iid = _add(
+                        f"<< /Type /XObject /Subtype /Image /Width {im.size[0]} /Height {im.size[1]} "
+                        f"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {len(jpg)} >>\nstream\n".encode("ascii")
+                        + jpg + b"\nendstream"
+                    )
+                    res.append(f"/XObject << /Im0 {iid} 0 R >>")
+                    cparts.append(f"q {pw} 0 0 {ph} 0 0 cm /Im0 Do Q\n")
+                if spec.get("text_lines"):
+                    res.append(f"/Font << /F1 {fid} 0 R >>")
+                    y = spec.get("text_y", 720)
+                    fsz = spec.get("font_size", 11)
+                    tb = ["BT", f"/F1 {fsz} Tf", f"72 {y} Td"]
+                    for idx, ln in enumerate(spec["text_lines"]):
+                        if idx > 0:
+                            tb.append("0 -16 Td")
+                        tb.append(f"({esc(ln)}) Tj")
+                    tb.append("ET\n")
+                    cparts.append("\n".join(tb))
+                cb = "".join(cparts).encode("latin-1", "replace")
+                cid = _add(f"<< /Length {len(cb)} >>\nstream\n".encode("ascii") + cb + b"\nendstream")
+                pids.append(_add(f"<< /Type /Page /Parent {pp} 0 R /MediaBox [0 0 {pw} {ph}] /Resources << {' '.join(res)} >> /Contents {cid} 0 R >>".encode("ascii")))
+            objs[pp - 1] = f"<< /Type /Pages /Kids [ {' '.join(f'{p} 0 R' for p in pids)} ] /Count {len(pids)} >>".encode("ascii")
+            cat = _add(f"<< /Type /Catalog /Pages {pp} 0 R >>".encode("ascii"))
+            out = bytearray(b"%PDF-1.4\n")
+            offs = [0]
+            for i, b in enumerate(objs, 1):
+                offs.append(len(out))
+                out.extend(f"{i} 0 obj\n".encode("ascii") + b + b"\nendobj\n")
+            xp = len(out)
+            out.extend(f"xref\n0 {len(objs)+1}\n0000000000 65535 f \n".encode("ascii"))
+            for o in offs[1:]:
+                out.extend(f"{o:010d} 00000 n \n".encode("ascii"))
+            out.extend(f"trailer\n<< /Size {len(objs)+1} /Root {cat} 0 R >>\nstartxref\n{xp}\n%%EOF\n".encode("ascii"))
+            out_path.write_bytes(out)
+
+        from PIL import Image as _PImg, ImageDraw as _PDraw, ImageFont as _PFont
+        def _pfont(sz):
+            for fn in ("/System/Library/Fonts/Supplemental/Arial.ttf", "/System/Library/Fonts/Helvetica.ttc"):
+                if Path(fn).exists():
+                    return _PFont.truetype(fn, sz)
+            return _PFont.load_default(size=sz)
+        def _scan_img(lines, rotate_cw=0):
+            im = _PImg.new("RGB", (1275, 1650), (252, 250, 245))
+            dr = _PDraw.Draw(im)
+            fnt = _pfont(32)
+            y = 120
+            for ln in lines:
+                dr.text((90, y), ln, fill=(25, 25, 25), font=fnt)
+                y += 56
+            return im.rotate(-rotate_cw, expand=True) if rotate_cw else im
+
+        lease_pdf = td_path / "hybrid_lease.pdf"
+        _build_pdf([
+            {"text_lines": ["COMMERCIAL LEASE AGREEMENT", "Landlord: Fictional Properties LLC", "Tenant: Fictional Studio Inc."]},
+            {"image": _scan_img([
+                "SECTION 8. TERMINATION AND DEFAULT",
+                "Tenant shall have a 14 day cure period and thirty days",
+                "written notice prior to termination under governing law.",
+            ]), "text_lines": ["Page 2 of 3 - Confidential"], "text_y": 24, "font_size": 9},
+            {"image": _scan_img([
+                "ADDENDUM A - PARKING ALLOCATION",
+                "Tenant receives fourteen reserved parking spaces",
+                "adjacent to Loading Dock 7.",
+            ], rotate_cw=90)},
+        ], lease_pdf)
+        lr = extract(lease_pdf, "document", ocr=True, embed=False, stride=5000, native_text=True)
+        check("hybrid_bates_pdf_ocr", "cure period" in lr["parts"][1]["text"].lower() and "Page 2 of 3 - Confidential" in lr["parts"][1]["text"], repr(lr["parts"][1]["text"][:120]))
+        check("rotated_90_pdf_scan_ocr", "parking allocation" in lr["parts"][2]["text"].lower(), repr(lr["parts"][2]["text"][:120]))
+        check("multipage_legal_kind_propagated", all("legal" in p["kinds"] for p in lr["parts"]), str([p["kinds"] for p in lr["parts"]]))
+
+        inv2_pdf = td_path / "twopage_inv.pdf"
+        _build_pdf([
+            {"image": _scan_img(["FICTIONAL ELECTRIC CO", "INVOICE #9001", "Circuit 14 panel work $1,200.00"])},
+            {"image": _scan_img(["INVOICE #9001 Page 2 of 2", "Subtotal: $1,840.00", "TOTAL DUE: $1,840.00", "Payment terms: Net thirty days"])},
+        ], inv2_pdf)
+        ir = extract(inv2_pdf, "document", ocr=True, embed=False, stride=5000, native_text=True)
+        inv_totals = [e["value"]["decimal"] for p in ir["parts"] for e in p["evidence"] if e.get("field") == "total_candidate"]
+        check("twopage_invoice_kind_propagated", all("invoice" in p["kinds"] for p in ir["parts"]), str([p["kinds"] for p in ir["parts"]]))
+        check("twopage_invoice_total_extracted", "1840.00" in inv_totals, str(inv_totals))
+
         # Loop ledger checks (0o600, non-content, outside Git).
         work = td_path / "ledger_work"
         rec = record_loop(

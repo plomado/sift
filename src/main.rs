@@ -32,6 +32,9 @@ struct SearchCli {
     /// Include assets whose observations are historical (moved/replaced/pruned)
     #[arg(long)]
     include_historical: bool,
+    /// Collapse multiple matching pages/frames from the same file into one top hit
+    #[arg(long)]
+    group_by_file: bool,
     /// Print readable terminal output with jump targets, match reasons, and excerpts
     #[arg(long)]
     human: bool,
@@ -103,10 +106,16 @@ enum Action {
     /// Return full evidence, resolved file paths, and vector availability for one hit
     Inspect {
         hit_id: String,
+        /// Print readable provenance, plugin versions, and record summary instead of JSON
+        #[arg(long)]
+        human: bool,
     },
     /// Look up content fingerprint by SHA-256 (or 8+ hex prefix) with current/historical locations and attributes
     Asset {
         sha: String,
+        /// Print readable locations, plugin versions, and segment summary instead of JSON
+        #[arg(long)]
+        human: bool,
     },
     Why {
         hit_id: String,
@@ -713,14 +722,31 @@ fn run_batch(
                         Some(Value::Bool(b)) => b,
                         Some(_) => bail!("invalid: include_historical must be a boolean"),
                     };
+                    let group_by_file = match obj.remove("group_by_file") {
+                        None | Some(Value::Null) => false,
+                        Some(Value::Bool(b)) => b,
+                        Some(_) => bail!("invalid: group_by_file must be a boolean"),
+                    };
                     let q: Search = serde_json::from_value(Value::Object(obj.clone()))
                         .context("invalid search request")?;
                     if let Some(f) = fields {
-                        let (v, _) =
-                            query::search_compact_with_ids(c, &q, &f, worker, include_historical)?;
+                        let (v, _) = query::search_compact_with_ids_grouped(
+                            c,
+                            &q,
+                            &f,
+                            worker,
+                            include_historical,
+                            group_by_file,
+                        )?;
                         v
                     } else {
-                        query::search_with_opts(c, &q, worker, include_historical)?
+                        query::search_with_opts_grouped(
+                            c,
+                            &q,
+                            worker,
+                            include_historical,
+                            group_by_file,
+                        )?
                     }
                 }
                 "inspect" => {
@@ -889,7 +915,7 @@ fn run() -> Result<(Option<String>, Value, i32)> {
     let mut human_out: Option<String> = None;
     let value = match cli.command {
         Action::Plugins { stale, human } => {
-            let v = query::plugins(Some(&c), &registry, stale)?;
+            let v = query::plugins_with_home(Some(&c), Some(&home), &registry, stale)?;
             if human && !cli.json {
                 human_out = Some(query::format_plugins_human(&v));
             }
@@ -900,15 +926,22 @@ fn run() -> Result<(Option<String>, Value, i32)> {
         Action::Duplicates => query::duplicates(&c)?,
         Action::Search(sc) => {
             let (mut res, matched_ids) = if let Some(spec) = &sc.fields {
-                query::search_compact_with_ids(
+                query::search_compact_with_ids_grouped(
                     &c,
                     &sc.query,
                     spec,
                     &mut worker,
                     sc.include_historical,
+                    sc.group_by_file,
                 )?
             } else {
-                let v = query::search_with_opts(&c, &sc.query, &mut worker, sc.include_historical)?;
+                let v = query::search_with_opts_grouped(
+                    &c,
+                    &sc.query,
+                    &mut worker,
+                    sc.include_historical,
+                    sc.group_by_file,
+                )?;
                 let ids: Vec<String> = v["hits"]
                     .as_array()
                     .map(|a| {
@@ -933,8 +966,20 @@ fn run() -> Result<(Option<String>, Value, i32)> {
             }
             res
         }
-        Action::Inspect { hit_id } => query::inspect_full(&c, &hit_id)?,
-        Action::Asset { sha } => query::asset(&c, &sha)?,
+        Action::Inspect { hit_id, human } => {
+            let v = query::inspect_full(&c, &hit_id)?;
+            if human && !cli.json {
+                human_out = Some(query::format_inspect_human(&v));
+            }
+            v
+        }
+        Action::Asset { sha, human } => {
+            let v = query::asset(&c, &sha)?;
+            if human && !cli.json {
+                human_out = Some(query::format_asset_human(&v));
+            }
+            v
+        }
         Action::Why { hit_id } => query::inspect(&c, &hit_id, None)?,
         Action::Nearby { hit_id, seconds } => query::inspect(&c, &hit_id, Some(seconds))?,
         Action::Similar {
