@@ -477,7 +477,7 @@ def _xml_safe_parse(raw_bytes):
     import xml.etree.ElementTree as ET
     from xml.parsers import expat
 
-    parser = expat.ParserCreate()
+    parser = expat.ParserCreate(namespace_separator="}")
     parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
 
     def _reject(*_args):

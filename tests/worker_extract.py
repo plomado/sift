@@ -273,7 +273,7 @@ def main() -> None:
         xml_p = td_path / "ns.xml"
         xml_p.write_text('<?xml version="1.0"?><ns:root xmlns:ns="urn:test"><ns:item id="XMLTOK7">ok</ns:item></ns:root>', encoding="utf-8")
         xml_r = extract(xml_p, "document", ocr=False, embed=False, stride=5000, native_text=True)
-        check("xml_ns", "structured" in xml_r["parts"][0]["kinds"] and "XMLTOK7" in xml_r["parts"][0]["text"])
+        check("xml_ns", "structured" in xml_r["parts"][0]["kinds"] and "XMLTOK7" in xml_r["parts"][0]["text"] and "ns:item" not in xml_r["parts"][0]["text"])
 
         xxe_p = td_path / "xxe.xml"
         xxe_p.write_text('<!DOCTYPE x [<!ENTITY foo "bar">]><x>&foo;</x>', encoding="utf-8")
@@ -368,6 +368,13 @@ def main() -> None:
         xn_r = extract(xlsx_num, "document", ocr=False, embed=False, stride=5000, native_text=True)
         xn_txt = xn_r["parts"][0]["text"]
         check("xlsx_numeric_sheet_order", xn_txt.find("ZERO1") < xn_txt.find("FIRST2") < xn_txt.find("LAST10"), f"txt={xn_txt!r}")
+
+        xlsx_ns = td_path / "prefixed.xlsx"
+        with _zf.ZipFile(xlsx_ns, "w") as zfh:
+            zfh.writestr("xl/workbook.xml", '<x:workbook xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheets><x:sheet name="Prefixed" sheetId="1"/></x:sheets></x:workbook>')
+            zfh.writestr("xl/worksheets/sheet1.xml", '<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetData><x:row><x:c t="inlineStr"><x:is><x:t>PREFTOK9</x:t></x:is></x:c></x:row></x:sheetData></x:worksheet>')
+        xns_r = extract(xlsx_ns, "document", ocr=False, embed=False, stride=5000, native_text=True)
+        check("xlsx_prefixed_ns", "PREFTOK9" in xns_r["parts"][0]["text"] and "Sheet: Prefixed" in xns_r["parts"][0]["text"], f"txt={xns_r['parts'][0]['text']!r}")
 
         _read_zip_member_bounded = w["_read_zip_member_bounded"]
         bomb_p = td_path / "cap.zip"
