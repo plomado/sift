@@ -947,6 +947,69 @@ def main() -> None:
             con.close()
             assert rc == 4 and ferr == f"plugin_error:sha_boom_{ver}", (ver, rc, ferr)
 
+        # Q-T11: --dry-run distinguishes new vs edited, treats bumped failed plugin-only files as would_upgrade
+        # (never misreporting previously failed), surfaces removed count on delete, and marks replaced prior
+        # versions as 'replaced' instead of 'lost' in search/inspect/asset --human.
+        q11_src = root / "q11_src"
+        q11_home = root / "q11_home"
+        q11_pdir = root / "q11_plugins"
+        for d in (q11_src, q11_home, q11_pdir):
+            d.mkdir(mode=0o700)
+        (q11_src / "note.md").write_text("Old roofing quote Cedar Ridge $8,400\n", encoding="utf-8")
+        (q11_src / "keep.txt").write_text("Unchanged tax note\n", encoding="utf-8")
+        tp11 = q11_pdir / "t11.py"
+        tp11.write_text(
+            "#!/usr/bin/env python3\nimport json, sys\nVER = '1.0.0'\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == '--manifest':\n"
+            "    print(json.dumps({'id':'t11','version':VER,'media':['document'],'enabled_by_default':True}))\n"
+            "    raise SystemExit(0)\n"
+            "sys.stdin.readline()\n"
+            "print(json.dumps({'ok':{'plugin_id':'t11','plugin_version':VER,'records':[{'locator':{'type':'tag','name':'t'},'text':'t11_'+VER,'kinds':['unknown']}]}}))\n",
+            encoding="utf-8",
+        )
+        os.chmod(tp11, 0o700)
+        rc, _, err = _run([sift_bin, "--home", str(q11_home), "--plugin-dir", str(q11_pdir), "index", "--source", "p", "--root", str(q11_src)], env=no_models_env)
+        assert rc == 0, err
+        # Edit note.md (change content + size), add added.txt, bump t11 to 2.0.0.
+        (q11_src / "note.md").write_text("Revised roofing quote Summit Roofing $9,150 with flashing details\n", encoding="utf-8")
+        (q11_src / "added.txt").write_text("New receipt line item\n", encoding="utf-8")
+        tp11.write_text(tp11.read_text(encoding="utf-8").replace("VER = '1.0.0'", "VER = '2.0.0'"), encoding="utf-8")
+        db11_before = _sha256(q11_home / "catalog.sqlite3")
+        rc, d11h, _ = _run([sift_bin, "--home", str(q11_home), "--plugin-dir", str(q11_pdir), "index", "--source", "p", "--root", str(q11_src), "--dry-run", "--human"], env=no_models_env)
+        assert rc == 0 and "1 new · 1 edited · 1 would upgrade · 0 unchanged · 0 previously failed" in d11h and "- added.txt" in d11h and "- note.md" in d11h and "- keep.txt [t11]" in d11h, d11h
+        assert _sha256(q11_home / "catalog.sqlite3") == db11_before, "Q-T11 dry-run mutated catalog!"
+        rc, d11j, _ = _run([sift_bin, "--home", str(q11_home), "--plugin-dir", str(q11_pdir), "index", "--source", "p", "--root", str(q11_src), "--dry-run"], env=no_models_env)
+        cp11 = json.loads(d11j)["catalog_preview"]
+        assert cp11["would_index"] == 2 and cp11["would_add"] == 1 and cp11["would_edit"] == 1 and cp11["would_upgrade"] == 1, cp11
+        # Apply update, verify historical edited-away text shows 'replaced' (not 'lost').
+        rc, _, err = _run([sift_bin, "--home", str(q11_home), "--plugin-dir", str(q11_pdir), "index", "--source", "p", "--root", str(q11_src)], env=no_models_env)
+        assert rc == 0, err
+        rc, r11_sh, _ = _run([sift_bin, "--home", str(q11_home), "search", "--text", "cedar ridge", "--include-historical", "--human"], env=no_models_env)
+        assert rc == 0 and "[replaced · last seen " in r11_sh and "[p (replaced, last seen " in r11_sh, r11_sh
+        r11_h8 = r11_sh.split("[hit:", 1)[1].split()[0]
+        r11_s8 = r11_sh.split("sha:", 1)[1].split("]")[0]
+        rc, r11_ins, _ = _run([sift_bin, "--home", str(q11_home), "inspect", r11_h8, "--human"], env=no_models_env)
+        assert rc == 0 and "[p | replaced]" in r11_ins and "replaced, lost, or moved" in r11_ins, r11_ins
+        rc, r11_as, _ = _run([sift_bin, "--home", str(q11_home), "asset", r11_s8, "--human"], env=no_models_env)
+        assert rc == 0 and "[p | replaced]" in r11_as and "replaced, lost, or moved" in r11_as, r11_as
+        # Removing added.txt surfaces '· 1 removed' in index --human.
+        (q11_src / "added.txt").unlink()
+        rc, r11_rm, _ = _run([sift_bin, "--home", str(q11_home), "--plugin-dir", str(q11_pdir), "index", "--source", "p", "--root", str(q11_src), "--human"], env=no_models_env)
+        assert rc == 0 and "· 1 removed" in r11_rm, r11_rm
+        # Bumping a failed plugin-only file previews as would_upgrade instead of previously failed.
+        po_p.write_text(
+            "#!/usr/bin/env python3\nimport json, sys\nVER = '3.0.0'\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == '--manifest':\n"
+            "    print(json.dumps({'id':'tag_only','version':VER,'media':['document'],'enabled_by_default':False}))\n"
+            "    raise SystemExit(0)\n"
+            "sys.stdin.readline()\n"
+            "print(json.dumps({'ok':{'plugin_id':'tag_only','plugin_version':VER,'records':[{'locator':{'type':'tag','name':'t'},'text':'ok','kinds':['unknown']}]}}))\n",
+            encoding="utf-8",
+        )
+        os.chmod(po_p, 0o700)
+        rc, p11_dry, _ = _run([sift_bin, "--home", str(q10_sha_home), "--plugin-dir", str(q10_pdir), "index", "--source", "po", "--root", str(q10_po_src), "--plugins", "tag_only", "--dry-run", "--human"], env=no_models_env)
+        assert rc == 0 and "0 new · 1 would upgrade · 0 unchanged · 0 previously failed" in p11_dry and "only.txt [tag_only]" in p11_dry, p11_dry
+
         # 10. Originals untouched
         for name, old_sha in orig_hashes.items():
             assert _sha256(src / name) == old_sha, f"original modified: {name}"

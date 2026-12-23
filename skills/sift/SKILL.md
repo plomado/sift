@@ -50,7 +50,7 @@ sift --home <SHARE_SUBDIR> --work-dir <LOCAL_0700> logs --live --level info --li
 - **Versioned plugins:** Core built-ins: `metadata`, `native_text` (docs/email/archive), `ocr` (`photo`/`video`/`pdf`), `visual_embed` (`photo`/`video`). `--plugins` aliases `--attributes`; `<type>:<plugin>` scopes supported. Every record stores `plugin_id` + `plugin_version`; upgrades re-run only affected files and preserve sibling outputs. External plugins require `--plugin-dir` (non-symlink, non-group/world-writable). Archives are read-only.
 - **Optional probationary:** `audio_transcript` (disabled by default, zero bundled downloads; must prove itself on real footage search).
 - **Refused unproven (exit 3):** `objects`, `summary_plain`, `summary_deep`.
-- **Safety & logs:** Skips dotfiles, `.photoslibrary`, staged `--home`, symlinks, FIFOs/sockets/devices. Transient walk errors retry 2x; unreadable subtrees exit `4` and never prune. One `runtime_logs` table inside `catalog.sqlite3` (no content/EXIF/GPS/OCR/vectors).
+- **Safety & logs:** Skips dotfiles, `.photoslibrary`, staged `--home`, symlinks, FIFOs/sockets/devices. Transient walk errors retry 2x; unreadable subtrees exit `4` and never prune. One `runtime_logs` table inside `catalog.sqlite3` (no content/EXIF/GPS/OCR/vectors). `--dry-run` previews new, edited, upgrade (incl. bumped failed), and failed files zero-write.
 
 ## Search & inspect
 

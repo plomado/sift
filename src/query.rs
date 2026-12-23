@@ -819,10 +819,19 @@ fn asset_locations(c: &Connection, hash: &str) -> Result<Value> {
     let mut current = Vec::new();
     let mut historical = Vec::new();
     if has_table(c, "observations") {
-        let mut st = c.prepare(
-            "SELECT alias, path, status, first_seen, last_seen, last_generation
-             FROM observations WHERE hash=?1 ORDER BY status ASC, alias ASC, path ASC",
-        )?;
+        let sql = if has_table(c, "files") {
+            "SELECT o.alias, o.path, o.status, o.first_seen, o.last_seen, o.last_generation,
+                    CASE WHEN o.status='historical' AND EXISTS(
+                        SELECT 1 FROM files f2
+                        WHERE f2.alias=o.alias AND f2.path=o.path AND f2.present=1
+                          AND f2.hash IS NOT NULL AND f2.hash!=o.hash
+                    ) THEN 1 ELSE 0 END AS replaced
+             FROM observations o WHERE o.hash=?1 ORDER BY o.status ASC, o.alias ASC, o.path ASC"
+        } else {
+            "SELECT alias, path, status, first_seen, last_seen, last_generation, 0 AS replaced
+             FROM observations WHERE hash=?1 ORDER BY status ASC, alias ASC, path ASC"
+        };
+        let mut st = c.prepare(sql)?;
         let mut rows = st.query([hash])?;
         while let Some(r) = rows.next()? {
             let alias: String = r.get(0)?;
@@ -831,9 +840,10 @@ fn asset_locations(c: &Connection, hash: &str) -> Result<Value> {
             let first_seen: String = r.get(3)?;
             let last_seen: String = r.get(4)?;
             let gen: i64 = r.get(5)?;
+            let replaced: i64 = r.get(6)?;
             let ok = avail.iter().any(|(a, ok)| a == &alias && *ok);
             let abs = roots.get(&alias).map(|rt| Path::new(rt).join(&rel));
-            let entry = json!({
+            let mut entry = json!({
                 "alias": alias,
                 "path": rel,
                 "absolute_path": abs,
@@ -843,6 +853,9 @@ fn asset_locations(c: &Connection, hash: &str) -> Result<Value> {
                 "last_seen": last_seen,
                 "last_generation": gen
             });
+            if replaced == 1 {
+                entry["replaced"] = json!(true);
+            }
             if status == "current" {
                 current.push(entry);
             } else {
@@ -2208,9 +2221,14 @@ fn format_hit_locations(h: &Value) -> Vec<String> {
                 let obs = s["observation_status"].as_str().unwrap_or("current");
                 let avail = s["available"].as_bool() == Some(true);
                 let tag = if obs == "historical" {
+                    let kind_word = if s["replaced"].as_bool() == Some(true) {
+                        "replaced"
+                    } else {
+                        "lost"
+                    };
                     match fmt_date_prefix(s["last_seen"].as_str()) {
-                        Some(d) => format!("{alias} (lost, last seen {d})"),
-                        None => format!("{alias} (lost)"),
+                        Some(d) => format!("{alias} ({kind_word}, last seen {d})"),
+                        None => format!("{alias} ({kind_word})"),
                     }
                 } else if !avail {
                     format!("{alias} (offline)")
@@ -2307,6 +2325,10 @@ pub fn format_hits_human(res: &Value) -> String {
                 let state_badge = match h["asset_state"].as_str().unwrap_or("available") {
                     "offline" => "  [offline]".to_string(),
                     "lost" => {
+                        let all_replaced = h["sources"].as_array().is_some_and(|a| {
+                            !a.is_empty() && a.iter().all(|s| s["replaced"].as_bool() == Some(true))
+                        });
+                        let label = if all_replaced { "replaced" } else { "lost" };
                         let newest_seen = h["sources"].as_array().and_then(|a| {
                             a.iter()
                                 .filter_map(|s| s["last_seen"].as_str())
@@ -2314,8 +2336,8 @@ pub fn format_hits_human(res: &Value) -> String {
                                 .and_then(|s| fmt_date_prefix(Some(s)))
                         });
                         match newest_seen {
-                            Some(d) => format!("  [lost · last seen {d}]"),
-                            None => "  [lost]".to_string(),
+                            Some(d) => format!("  [{label} · last seen {d}]"),
+                            None => format!("  [{label}]"),
                         }
                     }
                     _ => String::new(),
@@ -2803,7 +2825,12 @@ pub fn format_inspect_human(res: &Value) -> String {
         }
     }
     if let Some(arr) = hist_locs {
-        lines.push("Historical locations (lost or moved):".to_string());
+        let heading = if arr.iter().any(|l| l["replaced"].as_bool() == Some(true)) {
+            "Historical locations (replaced, lost, or moved):"
+        } else {
+            "Historical locations (lost or moved):"
+        };
+        lines.push(heading.to_string());
         for loc in arr {
             let alias = strip_control(loc["alias"].as_str().unwrap_or(""));
             let path = strip_control(
@@ -2812,10 +2839,15 @@ pub fn format_inspect_human(res: &Value) -> String {
                     .or_else(|| loc["path"].as_str())
                     .unwrap_or(""),
             );
+            let state = if loc["replaced"].as_bool() == Some(true) {
+                "replaced"
+            } else {
+                "lost"
+            };
             let seen = fmt_date_prefix(loc["last_seen"].as_str())
                 .map(|d| format!("  (last seen {d})"))
                 .unwrap_or_default();
-            lines.push(format!("  - [{alias} | lost] {path}{seen}"));
+            lines.push(format!("  - [{alias} | {state}] {path}{seen}"));
         }
     }
     if let Some(details) = res["attributes"]["details"].as_object() {
@@ -2893,22 +2925,53 @@ pub fn format_index_human(res: &Value) -> String {
             .or_else(|| c["supported"].as_u64())
             .unwrap_or(0);
         if let Some(cp) = res.get("catalog_preview").filter(|v| v.is_object()) {
-            let new_c = cp["would_index"].as_u64().unwrap_or(0);
+            let add_c = cp["would_add"]
+                .as_u64()
+                .or_else(|| cp["would_index"].as_u64())
+                .unwrap_or(0);
+            let edit_c = cp["would_edit"].as_u64().unwrap_or(0);
             let upg_c = cp["would_upgrade"].as_u64().unwrap_or(0);
             let unch_c = cp["unchanged"].as_u64().unwrap_or(0);
             let pf_c = cp["previous_failed"].as_u64().unwrap_or(0);
-            format!("Dry run: {selected} selected · {new_c} new · {upg_c} would upgrade · {unch_c} unchanged · {pf_c} previously failed ({elapsed_ms} ms)")
+            if edit_c > 0 {
+                format!("Dry run: {selected} selected · {add_c} new · {edit_c} edited · {upg_c} would upgrade · {unch_c} unchanged · {pf_c} previously failed ({elapsed_ms} ms)")
+            } else {
+                format!("Dry run: {selected} selected · {add_c} new · {upg_c} would upgrade · {unch_c} unchanged · {pf_c} previously failed ({elapsed_ms} ms)")
+            }
         } else {
             let deferred = c["deferred"].as_u64().unwrap_or(0);
             let excluded = c["excluded"].as_u64().unwrap_or(0);
             format!("Dry run: {selected} selected · {deferred} deferred · {excluded} excluded ({elapsed_ms} ms)")
         }
     } else {
-        format!("Indexed: {indexed} processed · {upgraded} upgraded · {unchanged} unchanged · {dup} duplicate · {failed} failed ({elapsed_ms} ms)")
+        let removed = c["removed"].as_u64().unwrap_or(0);
+        let rem_part = if removed > 0 {
+            format!(" · {removed} removed")
+        } else {
+            String::new()
+        };
+        format!("Indexed: {indexed} processed · {upgraded} upgraded · {unchanged} unchanged · {dup} duplicate · {failed} failed{rem_part} ({elapsed_ms} ms)")
     };
     let mut lines = vec![header];
     if dry {
         if let Some(cp) = res.get("catalog_preview").filter(|v| v.is_object()) {
+            for (key, total_key, label) in [
+                ("new_paths", "would_add", "new"),
+                ("edited_paths", "would_edit", "edited"),
+            ] {
+                if let Some(arr) = cp[key].as_array().filter(|a| !a.is_empty()) {
+                    let total_n = cp[total_key].as_u64().unwrap_or(arr.len() as u64);
+                    lines.push(format!("  {label} ({total_n}):"));
+                    let shown = arr.len().min(10);
+                    for item in arr.iter().take(shown) {
+                        let p = strip_control(item["path"].as_str().unwrap_or(""));
+                        lines.push(format!("    - {p}"));
+                    }
+                    if total_n > shown as u64 {
+                        lines.push(format!("    ... ({} more)", total_n - shown as u64));
+                    }
+                }
+            }
             if let Some(ubp) = cp["upgrade_by_plugin"]
                 .as_object()
                 .filter(|m| !m.is_empty())
@@ -3286,7 +3349,14 @@ pub fn format_asset_human(res: &Value) -> String {
             .as_array()
             .filter(|a| !a.is_empty())
         {
-            lines.push(format!("{label}:"));
+            let heading = if bucket == "historical"
+                && arr.iter().any(|l| l["replaced"].as_bool() == Some(true))
+            {
+                "Historical locations (replaced, lost, or moved)"
+            } else {
+                label
+            };
+            lines.push(format!("{heading}:"));
             for loc in arr {
                 let alias = strip_control(loc["alias"].as_str().unwrap_or(""));
                 let path = strip_control(
@@ -3296,7 +3366,11 @@ pub fn format_asset_human(res: &Value) -> String {
                         .unwrap_or(""),
                 );
                 let state = if bucket == "historical" {
-                    "lost"
+                    if loc["replaced"].as_bool() == Some(true) {
+                        "replaced"
+                    } else {
+                        "lost"
+                    }
                 } else if loc["available"].as_bool() == Some(true) {
                     "available"
                 } else {
@@ -3493,22 +3567,38 @@ fn select(
         }
     }
     if include_historical && has_obs {
-        let mut stmt = c.prepare(
-            "SELECT o.hash, o.alias, o.path, o.status, o.last_seen FROM observations o
-             WHERE (?1 IS NULL OR o.alias=?1) ORDER BY o.status ASC, o.alias, o.path",
-        )?;
+        let sql = if has_table(c, "files") {
+            "SELECT o.hash, o.alias, o.path, o.status, o.last_seen,
+                    CASE WHEN o.status='historical' AND EXISTS(
+                        SELECT 1 FROM files f2
+                        WHERE f2.alias=o.alias AND f2.path=o.path AND f2.present=1
+                          AND f2.hash IS NOT NULL AND f2.hash!=o.hash
+                    ) THEN 1 ELSE 0 END AS replaced
+             FROM observations o
+             WHERE (?1 IS NULL OR o.alias=?1) ORDER BY o.status ASC, o.alias, o.path"
+        } else {
+            "SELECT o.hash, o.alias, o.path, o.status, o.last_seen, 0 AS replaced
+             FROM observations o
+             WHERE (?1 IS NULL OR o.alias=?1) ORDER BY o.status ASC, o.alias, o.path"
+        };
+        let mut stmt = c.prepare(sql)?;
         let mut rr = stmt.query([&q.source])?;
         while let Some(r) = rr.next()? {
             let alias = r.get::<_, String>(1)?;
             let status = r.get::<_, String>(3)?;
+            let replaced: i64 = r.get(5)?;
             let ok = avail.iter().any(|(a, ok)| a == &alias && *ok) && status == "current";
-            refs.entry(r.get(0)?).or_default().push(json!({
+            let mut entry = json!({
                 "alias": alias,
                 "path": r.get::<_, String>(2)?,
                 "available": ok,
                 "observation_status": status,
                 "last_seen": r.get::<_, String>(4)?
-            }));
+            });
+            if replaced == 1 {
+                entry["replaced"] = json!(true);
+            }
+            refs.entry(r.get(0)?).or_default().push(entry);
         }
     } else if include_historical {
         let mut stmt = c.prepare(
@@ -4070,6 +4160,46 @@ mod tests {
             dr_h.contains("2 would upgrade · 1 unchanged")
                 && dr_h.contains("doc_marker=2")
                 && dr_h.contains("a.pdf [doc_marker]")
+        );
+        let dr_edit = format_index_human(&json!({
+            "dry_run": true,
+            "selected_count": 4,
+            "elapsed_ms": 3,
+            "counts": {},
+            "catalog_preview": {
+                "would_index": 2, "would_add": 1, "would_edit": 1,
+                "would_upgrade": 1, "unchanged": 1, "previous_failed": 0,
+                "new_paths": [{"path":"new.jpg"}],
+                "edited_paths": [{"path":"notes/a.md"}],
+                "upgrade_by_plugin": {"doc_tagger": 1},
+                "upgrade_paths": [{"path":"tax.pdf","plugins":["doc_tagger"]}],
+                "failed_paths": []
+            }
+        }));
+        assert!(
+            dr_edit.contains("1 new · 1 edited · 1 would upgrade · 1 unchanged")
+                && dr_edit.contains("new (1):\n    - new.jpg")
+                && dr_edit.contains("edited (1):\n    - notes/a.md"),
+            "{dr_edit}"
+        );
+        let idx_rem = format_index_human(&json!({
+            "elapsed_ms": 12,
+            "plugin_upgrades": 0,
+            "counts": {"indexed": 0, "unchanged": 2, "duplicate": 0, "failed": 0, "removed": 1}
+        }));
+        assert!(idx_rem.contains("· 1 removed (12 ms)"), "{idx_rem}");
+        let rep_h = format_hits_human(&json!({
+            "hits": [{
+                "jump": "notes/a.md#L1-2", "media": "document", "kinds": ["unknown"],
+                "plugin_version": "native_text/3.1.0", "asset_state": "lost",
+                "sources": [{"alias":"p","path":"notes/a.md","observation_status":"historical","available":false,"last_seen":"2026-12-23T00:00:00Z","replaced":true}],
+                "match_reason": "text match (exact phrase)", "matched_excerpt": "old text"
+            }]
+        }));
+        assert!(
+            rep_h.contains("[replaced · last seen 2026-12-23]")
+                && rep_h.contains("[p (replaced, last seen 2026-12-23)] notes/a.md"),
+            "{rep_h}"
         );
         assert_eq!(
             build_fts_query("$1,840.00"),

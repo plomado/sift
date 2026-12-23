@@ -2172,14 +2172,42 @@ pub fn index(
                     .flatten()
                     .is_some();
             if source_exists && has_files && has_attrs {
-                let mut would_index: u64 = 0;
+                let mut would_add: u64 = 0;
+                let mut would_edit: u64 = 0;
                 let mut would_upgrade: u64 = 0;
                 let mut unchanged_cnt: u64 = 0;
                 let mut prev_failed: u64 = 0;
                 let mut upg_by_plugin: BTreeMap<String, u64> = BTreeMap::new();
+                let mut new_paths: Vec<Value> = Vec::new();
+                let mut edited_paths: Vec<Value> = Vec::new();
                 let mut upg_paths: Vec<Value> = Vec::new();
                 let mut fail_paths: Vec<Value> = Vec::new();
                 let mut seen_hashes_upgrade: BTreeSet<String> = BTreeSet::new();
+                let load_evs = |h: &str| -> BTreeMap<String, (String, String)> {
+                    if has_plugin_cols {
+                        load_asset_plugin_versions(rc, h).unwrap_or_default()
+                    } else {
+                        let mut legacy_map = BTreeMap::new();
+                        if let Ok(mut st) = rc.prepare(
+                            "SELECT attribute, status, extractor FROM asset_attributes WHERE hash=?1",
+                        ) {
+                            if let Ok(mut rr) = st.query([h]) {
+                                while let Ok(Some(r)) = rr.next() {
+                                    if let (Ok(attr), Ok(status), Ok(ext)) = (
+                                        r.get::<_, String>(0),
+                                        r.get::<_, String>(1),
+                                        r.get::<_, String>(2),
+                                    ) {
+                                        let (pid, pver) =
+                                            plugin::legacy_extractor_to_plugin(&ext, &attr);
+                                        legacy_map.insert(pid, (status, pver));
+                                    }
+                                }
+                            }
+                        }
+                        legacy_map
+                    }
+                };
                 for (p, kind, _sz) in selected_slice {
                     let Some(rel) = p.strip_prefix(&root).ok().and_then(|r| r.to_str()) else {
                         continue;
@@ -2197,42 +2225,61 @@ pub fn index(
                         .ok()
                         .flatten();
                     match (prev_row, cur_stamp) {
-                        (Some((old_s, Some(err), _)), Some(cs)) if old_s == cs => {
-                            prev_failed += 1;
-                            if fail_paths.len() < 20 {
-                                fail_paths.push(json!({"path": rel, "reason": err}));
+                        (Some((old_s, Some(err), prev_h)), Some(cs)) if old_s == cs => {
+                            let bumped_failed: Vec<String> =
+                                if let Some(h) = prev_h.as_deref().filter(|h| !h.is_empty()) {
+                                    let evs = load_evs(h);
+                                    req_app
+                                        .iter()
+                                        .filter(|pid| {
+                                            evs.get(*pid).is_some_and(|(st, old_ver)| {
+                                                st == "failed"
+                                                    && registry
+                                                        .active_version(pid)
+                                                        .is_some_and(|nv| nv != old_ver)
+                                            })
+                                        })
+                                        .cloned()
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+                            if !bumped_failed.is_empty() {
+                                if seen_hashes_upgrade.insert(prev_h.unwrap_or_default()) {
+                                    would_upgrade += 1;
+                                    for pid in &bumped_failed {
+                                        *upg_by_plugin.entry(pid.clone()).or_insert(0) += 1;
+                                    }
+                                    if upg_paths.len() < 20 {
+                                        upg_paths
+                                            .push(json!({"path": rel, "plugins": bumped_failed}));
+                                    }
+                                    per_path_action.insert(
+                                        rel.to_string(),
+                                        ("upgrade".into(), bumped_failed, None),
+                                    );
+                                } else {
+                                    unchanged_cnt += 1;
+                                    per_path_action.insert(
+                                        rel.to_string(),
+                                        ("unchanged".into(), vec![], None),
+                                    );
+                                }
+                            } else {
+                                prev_failed += 1;
+                                if fail_paths.len() < 20 {
+                                    fail_paths.push(json!({"path": rel, "reason": err}));
+                                }
+                                per_path_action.insert(
+                                    rel.to_string(),
+                                    ("previous_failed".into(), vec![], Some(err)),
+                                );
                             }
-                            per_path_action.insert(
-                                rel.to_string(),
-                                ("previous_failed".into(), vec![], Some(err)),
-                            );
                         }
                         (Some((old_s, None, Some(h))), Some(cs))
                             if old_s == cs && !h.is_empty() =>
                         {
-                            let evs = if has_plugin_cols {
-                                load_asset_plugin_versions(rc, &h).unwrap_or_default()
-                            } else {
-                                let mut legacy_map = BTreeMap::new();
-                                if let Ok(mut st) = rc.prepare(
-                                    "SELECT attribute, status, extractor FROM asset_attributes WHERE hash=?1",
-                                ) {
-                                    if let Ok(mut rr) = st.query([&h]) {
-                                        while let Ok(Some(r)) = rr.next() {
-                                            if let (Ok(attr), Ok(status), Ok(ext)) = (
-                                                r.get::<_, String>(0),
-                                                r.get::<_, String>(1),
-                                                r.get::<_, String>(2),
-                                            ) {
-                                                let (pid, pver) =
-                                                    plugin::legacy_extractor_to_plugin(&ext, &attr);
-                                                legacy_map.insert(pid, (status, pver));
-                                            }
-                                        }
-                                    }
-                                }
-                                legacy_map
-                            };
+                            let evs = load_evs(&h);
                             let stale: Vec<String> = req_app
                                 .iter()
                                 .filter(|pid| !is_plugin_up_to_date(&evs, pid, registry))
@@ -2259,18 +2306,33 @@ pub fn index(
                                     .insert(rel.to_string(), ("unchanged".into(), vec![], None));
                             }
                         }
-                        _ => {
-                            would_index += 1;
+                        (Some(_), _) => {
+                            would_edit += 1;
+                            if edited_paths.len() < 20 {
+                                edited_paths.push(json!({"path": rel}));
+                            }
+                            per_path_action.insert(rel.to_string(), ("edit".into(), vec![], None));
+                        }
+                        (None, _) => {
+                            would_add += 1;
+                            if new_paths.len() < 20 {
+                                new_paths.push(json!({"path": rel}));
+                            }
                             per_path_action.insert(rel.to_string(), ("index".into(), vec![], None));
                         }
                     }
                 }
+                let would_index = would_add + would_edit;
                 catalog_preview = Some(json!({
                     "source_exists": true,
                     "would_index": would_index,
+                    "would_add": would_add,
+                    "would_edit": would_edit,
                     "would_upgrade": would_upgrade,
                     "unchanged": unchanged_cnt,
                     "previous_failed": prev_failed,
+                    "new_paths": new_paths,
+                    "edited_paths": edited_paths,
                     "upgrade_by_plugin": upg_by_plugin,
                     "upgrade_paths": upg_paths,
                     "failed_paths": fail_paths
@@ -3054,24 +3116,29 @@ pub fn index(
     let elapsed_ms = start.elapsed().as_millis();
     let tx = c.transaction()?;
     if !is_partial {
-        if include_all_files {
-            tx.execute(
-                "UPDATE files SET present=0 WHERE alias=? AND generation!=?",
+        let removed = if include_all_files {
+            let n = tx.execute(
+                "UPDATE files SET present=0 WHERE alias=? AND generation!=? AND present=1",
                 params![alias, generation],
             )?;
             tx.execute(
                 "UPDATE observations SET status='historical' WHERE alias=? AND last_generation!=? AND status='current'",
                 params![alias, generation],
             )?;
+            n
         } else {
-            tx.execute(
-                "UPDATE files SET present=0 WHERE alias=? AND generation!=? AND (hash IS NULL OR hash NOT IN (SELECT hash FROM assets WHERE media='other'))",
+            let n = tx.execute(
+                "UPDATE files SET present=0 WHERE alias=? AND generation!=? AND present=1 AND (hash IS NULL OR hash NOT IN (SELECT hash FROM assets WHERE media='other'))",
                 params![alias, generation],
             )?;
             tx.execute(
                 "UPDATE observations SET status='historical' WHERE alias=? AND last_generation!=? AND status='current' AND hash NOT IN (SELECT hash FROM assets WHERE media='other')",
                 params![alias, generation],
             )?;
+            n
+        };
+        if removed > 0 {
+            counts["removed"] = json!(removed as u64);
         }
         tx.execute(
             "UPDATE sources SET running=0,last_complete=datetime('now'),report=? WHERE alias=?",
