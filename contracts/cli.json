@@ -100,7 +100,7 @@
       "needs_catalog": false,
       "summary": "List core, optional probationary, and external plugins (with indexed/stale counts when --home is given)",
       "args": ["--stale", "--human", "--plugin-dir <DIR>"],
-      "output": "json"
+      "output": "json by default, text with --human (unless --json)"
     },
     {
       "name": "doctor",
@@ -221,7 +221,7 @@
         "has_vector",
         "locator"
       ],
-      "output": "json"
+      "output": "json by default, text with --human (unless --json)"
     },
     {
       "name": "inspect",

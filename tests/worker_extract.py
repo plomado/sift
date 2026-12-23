@@ -130,6 +130,7 @@ def main() -> None:
         ("Total ref123456789.00", []),
         ("Total order12.34", []),
         ("Total Due 100.00", [("100.00", None)]),
+        ("Total Due Date 12.00", []),
         ("Due Date 12/19/2026", []),
         ("Past Due 10.00", []),
         ("Previous Balance Due 15.00", []),
@@ -144,6 +145,8 @@ def main() -> None:
     check("grand_total_beats_total_due", due_vs_grand == [Decimal("52.00")], f"got={due_vs_grand}")
     due_vs_paid = _totals(w, "Total Due 50.00\nAmount Paid 50.00")
     check("amount_paid_beats_total_due", due_vs_paid == [Decimal("50.00")], f"got={due_vs_paid}")
+    amt_due_vs_tot = _totals(w, "Total Amount Due 50.00\nTotal 42.18")
+    check("total_beats_total_amount_due", amt_due_vs_tot == [Decimal("42.18")], f"got={amt_due_vs_tot}")
     r_due_only = "ACME HARDWARE SUPPLY\nSubtotal 240.50\nSales Tax 44.00\nTOTAL DUE USD 284.50\nThank you for shopping\n"
     k_due, e_due = classify(r_due_only)
     check(

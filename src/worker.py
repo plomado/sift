@@ -224,12 +224,12 @@ def _normalize_money(raw_num, pre, post, qual_hint=""):
 
 def _label_rank(label, qualifier=""):
     both = (label + " " + qualifier).casefold()
+    if re.search(r"\b(?:total|amount|balance)(?:\s+amount)?\s+due\b", both):
+        return 0
     if re.search(r"\b(?:grand|round(?:ed)?)\b|amount\s+charged", both):
         return 3
     if re.search(r"net\s+total|total\s+amount|total\s+sales|balance\s+paid|amount\s+paid|net\s+payable", both):
         return 2
-    if re.search(r"\b(?:total|amount|balance)\s+due\b", both):
-        return 0
     return 1
 
 
@@ -253,7 +253,7 @@ def total_candidates(text):
         if match:
             label = match.group("label")
             qual = match.group("qual") or ""
-            if _TOTAL_LABEL_EXCLUDE_RE.search(qual):
+            if _TOTAL_LABEL_EXCLUDE_RE.search(f"{label} {qual}"):
                 continue
             if label.casefold() == "total" and re.search(r"^\s*rounding\b", qual, re.I):
                 continue

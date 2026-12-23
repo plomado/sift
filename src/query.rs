@@ -1222,6 +1222,7 @@ fn extract_decimal_tokens(raw: &str) -> Vec<String> {
     for tok in raw.split_whitespace() {
         let stripped = tok
             .trim_matches(|c: char| !c.is_ascii_digit() && c != '.' && c != ',')
+            .trim_end_matches('.')
             .replace(',', "");
         if let Some((int_p, frac_p)) = stripped.split_once('.') {
             if !int_p.is_empty()
@@ -1259,6 +1260,10 @@ fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
+fn strip_control(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
 pub fn format_hits_human(res: &Value) -> String {
     let mut lines = Vec::new();
     let hits = res.get("hits").and_then(Value::as_array);
@@ -1268,16 +1273,17 @@ pub fn format_hits_human(res: &Value) -> String {
             lines.push("No matching files found.".to_string());
         } else {
             for (idx, h) in arr.iter().enumerate() {
-                let jump = h
-                    .get("jump")
-                    .and_then(Value::as_str)
-                    .or_else(|| {
-                        h["sources"]
-                            .as_array()
-                            .and_then(|s| s.first())
-                            .and_then(|s| s["path"].as_str())
-                    })
-                    .unwrap_or("<unknown>");
+                let jump = strip_control(
+                    h.get("jump")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            h["sources"]
+                                .as_array()
+                                .and_then(|s| s.first())
+                                .and_then(|s| s["path"].as_str())
+                        })
+                        .unwrap_or("<unknown>"),
+                );
                 let media = h["media"].as_str().unwrap_or("other");
                 let kinds = h["kinds"]
                     .as_array()
@@ -1306,7 +1312,7 @@ pub fn format_hits_human(res: &Value) -> String {
                     idx + 1
                 ));
                 if let Some(why) = h["match_reason"].as_str() {
-                    lines.push(format!("    why: {why}"));
+                    lines.push(format!("    why: {}", strip_control(why)));
                 }
                 let snip = h["matched_excerpt"]
                     .as_str()
@@ -1319,7 +1325,7 @@ pub fn format_hits_human(res: &Value) -> String {
                     .unwrap_or("");
                 let one_line = snip.split_whitespace().collect::<Vec<_>>().join(" ");
                 if !one_line.is_empty() {
-                    let clipped: String = one_line.chars().take(180).collect();
+                    let clipped: String = strip_control(&one_line).chars().take(180).collect();
                     lines.push(format!("    \"{clipped}\""));
                 }
             }
@@ -1789,9 +1795,10 @@ mod tests {
         );
         assert!(validate(&serde_json::from_value(json!({"plugin":"../bad"})).unwrap()).is_err());
         assert_eq!(
-            extract_decimal_tokens("acme $284.50, 1,250.00"),
+            extract_decimal_tokens("acme $284.50, 1,250.00."),
             vec!["284.50", "1250.00"]
         );
+        assert_eq!(strip_control("a\x1b[31mb\n"), "a[31mb");
         assert_eq!(
             build_jump_target("a.pdf", &json!({"type":"page","page":3})),
             "a.pdf#page=3"
