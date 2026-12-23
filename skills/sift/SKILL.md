@@ -61,12 +61,12 @@ sift --home <STATE> search --text "meridian december 19" --fields id,media,jump,
 sift --home <STATE> search --text "\"exact phrase\"" --plugin dept_tagger --fields id,media,path
 sift --home <STATE> search --text "lease" --include-historical --fields id,media,path
 sift --home <STATE> asset <SHA256_OR_PREFIX> [--human]
-sift --home <STATE> inspect <HIT_ID> [--human]
+sift --home <STATE> inspect <HIT_OR_PREFIX> [--human]
 sift --home <STATE> search --theme "winter morning" --limit 36 --contact-sheet /tmp/sheet.png
 sift --home <STATE> contact-sheet --ids ID1,ID2 --out /tmp/grid.png [--cols 6] [--thumb 240]
-sift --home <STATE> similar <HIT_ID> --limit 10 --fields id,media,date,score,path
-sift --home <STATE> nearby <HIT_ID> --seconds 60
-sift --home <STATE> why <HIT_ID>
+sift --home <STATE> similar <HIT_OR_PREFIX> --limit 10 --fields id,media,date,score,path
+sift --home <STATE> nearby <HIT_OR_PREFIX> --seconds 60
+sift --home <STATE> why <HIT_OR_PREFIX> [--human]
 sift --home <STATE> batch --input requests.jsonl   # max 500 lines, 16 KB/line
 ```
 

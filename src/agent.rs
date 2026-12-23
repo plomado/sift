@@ -45,13 +45,14 @@ SEARCH (compact output saves tokens)
   sift --home <STATE> search --text "lease" --group-by-file --human
   sift --home <STATE> search --text "lease" --include-historical --fields id,media,path
   Filters: --text --visual --theme --kind --media --source --plugin --year --from --until --near LAT,LON,KM --limit 1..100 --cursor --include-historical --group-by-file --human --contact-sheet <OUT_PNG>
-  Natural queries: unquoted cardinals (0..99, compounds), ordinals (1st..12th), and month abbrevs expand safely; quoted "..." stays literal.
+  Natural queries: unquoted cardinals (0..99, compounds), ordinals (1st..12th), month abbrevs, month+day numeric dates (10/08, 2025-10-08), and comma-money expand safely; quoted "..." stays literal.
 
 INSPECT BY HIT OR SHA & VISUAL REVIEW
   sift --home <STATE> asset <SHA256_OR_PREFIX> [--human]    Attributes + current/historical locations
-  sift --home <STATE> inspect <HIT_ID> [--human]            Evidence + locations + attributes + has_vector
-  sift --home <STATE> similar <HIT_ID> --limit 10          Visual neighbors (no worker startup)
-  sift --home <STATE> nearby <HIT_ID> --seconds 60         Adjacent frames or capture times
+  sift --home <STATE> inspect <HIT_OR_PREFIX> [--human]     Evidence + locations + attributes + has_vector
+  sift --home <STATE> why <HIT_OR_PREFIX> [--human]         Plain-English match reason, plugin/version, evidence
+  sift --home <STATE> similar <HIT_OR_PREFIX> --limit 10    Visual neighbors (no worker startup)
+  sift --home <STATE> nearby <HIT_OR_PREFIX> --seconds 60   Adjacent frames or capture times
   sift --home <STATE> contact-sheet --ids ID1,ID2 --out <OUT_PNG> [--cols 6] [--thumb 240]
 
 BATCH (keeps SQLite + Python worker warm; max 500 lines, 16 KB/line)

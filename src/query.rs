@@ -1084,8 +1084,29 @@ pub fn asset(c: &Connection, sha_or_prefix: &str) -> Result<Value> {
     }))
 }
 
-pub fn inspect_full(c: &Connection, id: &str) -> Result<Value> {
-    let mut v = inspect(c, id, None)?;
+pub fn resolve_hit_id(c: &Connection, raw: &str) -> Result<String> {
+    let key = raw.trim();
+    ensure!(!key.is_empty() && !key.contains('\0'), "invalid hit_id");
+    let lower = key.to_ascii_lowercase();
+    if (8..=63).contains(&lower.len()) && lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut st =
+            c.prepare("SELECT hit FROM segments WHERE hit LIKE ?1 ORDER BY hit LIMIT 2")?;
+        let pat = format!("{lower}%");
+        let mut rows = st.query([pat])?;
+        let mut matches = Vec::new();
+        while let Some(r) = rows.next()? {
+            matches.push(r.get::<_, String>(0)?);
+        }
+        ensure!(!matches.is_empty(), "not_found");
+        ensure!(matches.len() == 1, "invalid: ambiguous hit_id prefix");
+        return Ok(matches.remove(0));
+    }
+    Ok(key.to_string())
+}
+
+pub fn inspect_full(c: &Connection, raw_id: &str) -> Result<Value> {
+    let id = resolve_hit_id(c, raw_id)?;
+    let mut v = inspect(c, &id, None)?;
     let roots = source_root_map(c)?;
     let mut resolved = Vec::new();
     if let Some(srcs) = v["hit"]["sources"].as_array() {
@@ -1106,7 +1127,7 @@ pub fn inspect_full(c: &Connection, id: &str) -> Result<Value> {
     let has_vector: bool = c
         .query_row(
             "SELECT vector IS NOT NULL FROM segments WHERE hit=?1",
-            [id],
+            [&id],
             |r| r.get::<_, i64>(0),
         )
         .optional()?
@@ -1124,11 +1145,12 @@ pub fn inspect_full(c: &Connection, id: &str) -> Result<Value> {
 
 pub fn similar(
     c: &Connection,
-    id: &str,
+    raw_id: &str,
     limit: usize,
     media: Option<&str>,
     fields_spec: Option<&str>,
 ) -> Result<Value> {
+    let id = resolve_hit_id(c, raw_id)?;
     ensure!((1..=100).contains(&limit), "invalid range");
     ensure!(
         matches!(
@@ -1142,7 +1164,7 @@ pub fn similar(
         None => None,
     };
     let anchor_vec_opt: Option<Option<Vec<u8>>> = c
-        .query_row("SELECT vector FROM segments WHERE hit=?1", [id], |r| {
+        .query_row("SELECT vector FROM segments WHERE hit=?1", [&id], |r| {
             r.get(0)
         })
         .optional()?;
@@ -1260,8 +1282,9 @@ pub fn resolve_contact_sheet_items(c: &Connection, ids: &[String]) -> Result<Vec
     Ok(out)
 }
 
-pub fn inspect(c: &Connection, id: &str, seconds: Option<u32>) -> Result<Value> {
-    let base = select(c, &Search::default(), &[], Some(id), None, true)?
+pub fn inspect(c: &Connection, raw_id: &str, seconds: Option<u32>) -> Result<Value> {
+    let id = resolve_hit_id(c, raw_id)?;
+    let base = select(c, &Search::default(), &[], Some(&id), None, true)?
         .pop()
         .context("not_found")?;
     if let Some(n) = seconds {
@@ -1404,8 +1427,107 @@ fn comma_insert(int_part: &str) -> String {
     out.chars().rev().collect()
 }
 
+fn month_name_to_num(w: &str) -> Option<(u32, &'static [&'static str])> {
+    let k = w.trim_end_matches('.');
+    match k {
+        "jan" | "january" => Some((1, &["jan", "january"])),
+        "feb" | "february" => Some((2, &["feb", "february"])),
+        "mar" | "march" => Some((3, &["mar", "march"])),
+        "apr" | "april" => Some((4, &["apr", "april"])),
+        "may" => Some((5, &["may"])),
+        "jun" | "june" => Some((6, &["jun", "june"])),
+        "jul" | "july" => Some((7, &["jul", "july"])),
+        "aug" | "august" => Some((8, &["aug", "august"])),
+        "sep" | "sept" | "september" => Some((9, &["sep", "sept", "september"])),
+        "oct" | "october" => Some((10, &["oct", "october"])),
+        "nov" | "november" => Some((11, &["nov", "november"])),
+        "dec" | "december" => Some((12, &["dec", "december"])),
+        _ => None,
+    }
+}
+
+fn parse_day_1_31(w: &str) -> Option<(u32, Vec<String>)> {
+    let k = trim_edge_punct(w).to_ascii_lowercase();
+    if k.len() <= 2 && !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()) {
+        let d = k.parse::<u32>().ok()?;
+        if (1..=31).contains(&d) {
+            let mut forms = vec![d.to_string()];
+            if let Some((tw, ow)) = num_to_words(d) {
+                if let Some(o) = ow {
+                    forms.push(format!("({} + {})", quote_fts(&tw), quote_fts(&o)));
+                } else {
+                    forms.push(quote_fts(&tw));
+                }
+            }
+            let day_expr = {
+                let mut parts = vec![quote_fts(&forms[0])];
+                parts.extend(forms[1..].iter().cloned());
+                format!("({})", parts.join(" OR "))
+            };
+            return Some((d, vec![day_expr]));
+        }
+    }
+    if let Some(d) = word_to_0_19(&k) {
+        if (1..=19).contains(&d) {
+            return Some((
+                d,
+                vec![format!(
+                    "({} OR {})",
+                    quote_fts(&k),
+                    quote_fts(&d.to_string())
+                )],
+            ));
+        }
+    }
+    None
+}
+
 fn expand_unquoted_token(tok: &str, next_tok: Option<&str>) -> (String, usize) {
     let low = trim_edge_punct(tok).to_ascii_lowercase();
+    // Month + day natural date match: "october 8" / "oct 8" / "may 3" also matches numeric "10/08" or "2025-10-08".
+    if let (Some((mm, grp)), Some(nt)) = (month_name_to_num(&low), next_tok) {
+        if let Some((dd, day_exprs)) = parse_day_1_31(nt) {
+            let month_expr = if grp.len() == 1 {
+                quote_fts(grp[0])
+            } else {
+                format!(
+                    "({})",
+                    grp.iter()
+                        .map(|m| quote_fts(m))
+                        .collect::<Vec<_>>()
+                        .join(" OR ")
+                )
+            };
+            let mm_pad = format!("{mm:02}");
+            let mm_plain = mm.to_string();
+            let dd_pad = format!("{dd:02}");
+            let dd_plain = dd.to_string();
+            let mut alts = vec![format!("({month_expr} AND {})", day_exprs[0])];
+            alts.push(format!("({} + {})", quote_fts(&mm_pad), quote_fts(&dd_pad)));
+            if dd_pad != dd_plain {
+                alts.push(format!(
+                    "({} + {})",
+                    quote_fts(&mm_pad),
+                    quote_fts(&dd_plain)
+                ));
+            }
+            if mm_pad != mm_plain {
+                alts.push(format!(
+                    "({} + {})",
+                    quote_fts(&mm_plain),
+                    quote_fts(&dd_pad)
+                ));
+                if dd_pad != dd_plain {
+                    alts.push(format!(
+                        "({} + {})",
+                        quote_fts(&mm_plain),
+                        quote_fts(&dd_plain)
+                    ));
+                }
+            }
+            return (format!("({})", alts.join(" OR ")), 2);
+        }
+    }
     // Thousands-grouped money/number equivalence: "1840.00" <-> "1,840.00" (skip bare 4-digit years like 2025).
     let had_cur = low.starts_with(['$', '€', '£', '¥']);
     let num_clean = low
@@ -1783,8 +1905,23 @@ pub fn format_hits_human(res: &Value) -> String {
                     "#{}  {jump}  [{media} | {kinds}]  ({pver}){total_str}{state_badge}",
                     idx + 1
                 ));
+                let short_hit: String = h["hit_id"]
+                    .as_str()
+                    .map(|s| strip_control(&s.chars().take(8).collect::<String>()))
+                    .unwrap_or_default();
+                let short_sha: String = h["asset_id"]
+                    .as_str()
+                    .map(|s| strip_control(&s.chars().take(8).collect::<String>()))
+                    .unwrap_or_default();
+                let id_tag = if !short_hit.is_empty() && !short_sha.is_empty() {
+                    format!("  [hit:{short_hit} sha:{short_sha}]")
+                } else {
+                    String::new()
+                };
                 if let Some(why) = h["match_reason"].as_str() {
-                    lines.push(format!("    why: {}", strip_control(why)));
+                    lines.push(format!("    why: {}{id_tag}", strip_control(why)));
+                } else if !id_tag.is_empty() {
+                    lines.push(format!("    id:{}", id_tag.trim_start()));
                 }
                 let snip = h["matched_excerpt"]
                     .as_str()
@@ -1965,6 +2102,15 @@ pub fn format_plugins_human(res: &Value) -> String {
             })
             .filter_map(|p| p["id"].as_str().map(strip_control))
             .collect();
+        let stale_default_ext: Vec<String> = arr
+            .iter()
+            .filter(|p| {
+                p["kind"] == "external"
+                    && p["enabled_by_default"].as_bool() == Some(true)
+                    && p["stale_assets"].as_i64().unwrap_or(0) > 0
+            })
+            .filter_map(|p| p["id"].as_str().map(strip_control))
+            .collect();
         let mut extra_flags = String::new();
         if need_ext {
             if let Some(pd) = res["plugin_dir"].as_str() {
@@ -1980,8 +2126,15 @@ pub fn format_plugins_human(res: &Value) -> String {
             if need_embed {
                 csv.push("visual_embed".into());
             }
+            for s in stale_default_ext {
+                if !csv.contains(&s) {
+                    csv.push(s);
+                }
+            }
             for s in stale_opt_in {
-                csv.push(s);
+                if !csv.contains(&s) {
+                    csv.push(s);
+                }
             }
             idx_flags.push_str(&format!(" --plugins {}", posix_quote(&csv.join(","))));
         } else {
@@ -2169,6 +2322,132 @@ pub fn format_inspect_human(res: &Value) -> String {
             }
         }
     }
+    lines.join("\n") + "\n"
+}
+
+pub fn format_index_human(res: &Value) -> String {
+    let c = &res["counts"];
+    let indexed = c["indexed"].as_u64().unwrap_or(0);
+    let unchanged = c["unchanged"].as_u64().unwrap_or(0);
+    let dup = c["duplicate"].as_u64().unwrap_or(0);
+    let failed = c["failed"].as_u64().unwrap_or(0);
+    let upgraded = res["plugin_upgrades"].as_u64().unwrap_or(0);
+    let elapsed_ms = res["elapsed_ms"].as_u64().unwrap_or(0);
+    let dry = res["dry_run"].as_bool() == Some(true);
+    let header = if dry {
+        format!("Dry run: {indexed} would index · {unchanged} unchanged · {dup} duplicate · {failed} failed ({elapsed_ms} ms)")
+    } else {
+        format!("Indexed: {indexed} processed · {upgraded} upgraded · {unchanged} unchanged · {dup} duplicate · {failed} failed ({elapsed_ms} ms)")
+    };
+    let mut lines = vec![header];
+    if let Some(pr) = res["plugins_run"].as_object().filter(|m| !m.is_empty()) {
+        let parts: Vec<String> = pr
+            .iter()
+            .map(|(k, v)| format!("{}={}", strip_control(k), v.as_u64().unwrap_or(0)))
+            .collect();
+        lines.push(format!("  plugins run: {}", parts.join(", ")));
+    }
+    if res["enumeration_complete"].as_bool() == Some(false) {
+        lines.push(
+            "  warning: enumeration incomplete (unobserved files were NOT pruned)".to_string(),
+        );
+    }
+    if let Some(ws) = res["warnings"].as_array() {
+        let list: Vec<String> = ws
+            .iter()
+            .filter_map(Value::as_str)
+            .map(strip_control)
+            .collect();
+        if !list.is_empty() {
+            lines.push(format!("  warnings: {}", list.join(", ")));
+        }
+    }
+    if let Some(errs) = res["errors"].as_array().filter(|a| !a.is_empty()) {
+        lines.push(format!("  errors ({}):", errs.len()));
+        for e in errs.iter().take(5) {
+            lines.push(format!("    - {}", strip_control(&e.to_string())));
+        }
+        if errs.len() > 5 {
+            lines.push(format!("    ... ({} more error(s))", errs.len() - 5));
+        }
+    }
+    lines.join("\n") + "\n"
+}
+
+pub fn format_why_human(res: &Value) -> String {
+    let hit = &res["hit"];
+    let jump = strip_control(hit["jump"].as_str().unwrap_or("<unknown>"));
+    let media = strip_control(hit["media"].as_str().unwrap_or("other"));
+    let kinds = strip_control(
+        &hit["kinds"]
+            .as_array()
+            .map(|ks| {
+                ks.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default(),
+    );
+    let pver = strip_control(hit["plugin_version"].as_str().unwrap_or(""));
+    let state = strip_control(hit["asset_state"].as_str().unwrap_or("available"));
+    let mut lines = vec![format!(
+        "Why: {jump}  [{media} | {kinds}]  ({pver})  [{state}]"
+    )];
+    lines.push(format!(
+        "  hit_id:   {}",
+        strip_control(hit["hit_id"].as_str().unwrap_or(""))
+    ));
+    lines.push(format!(
+        "  asset_id: {}",
+        strip_control(hit["asset_id"].as_str().unwrap_or(""))
+    ));
+    if let Some(ev) = hit["evidence"].as_array() {
+        lines.push("Evidence:".to_string());
+        for e in ev {
+            let field = strip_control(e["field"].as_str().unwrap_or("?"));
+            let ver = strip_control(
+                e["version"]
+                    .as_str()
+                    .or_else(|| e["plugin_id"].as_str())
+                    .unwrap_or(""),
+            );
+            match field.as_str() {
+                "text" => {
+                    let snip = e["excerpt"].as_str().unwrap_or("");
+                    let one_line: String =
+                        strip_control(&snip.split_whitespace().collect::<Vec<_>>().join(" "))
+                            .chars()
+                            .take(180)
+                            .collect();
+                    lines.push(format!("  - text ({ver}): \"{one_line}\""));
+                }
+                "kind" => {
+                    let val = strip_control(e["value"].as_str().unwrap_or(""));
+                    let ex = strip_control(e["excerpt"].as_str().unwrap_or(""));
+                    lines.push(format!("  - kind={val} ({ver}): {ex}"));
+                }
+                "total_candidate" => {
+                    let dec = strip_control(e["value"]["decimal"].as_str().unwrap_or(""));
+                    let cur = strip_control(e["value"]["currency"].as_str().unwrap_or(""));
+                    let ex = strip_control(e["excerpt"].as_str().unwrap_or(""));
+                    let amt = if cur.is_empty() {
+                        dec
+                    } else {
+                        format!("{cur} {dec}")
+                    };
+                    lines.push(format!("  - total={amt} ({ver}): {ex}"));
+                }
+                "locator" => {}
+                _ => {
+                    let val = strip_control(&e["value"].to_string());
+                    let clipped: String = val.chars().take(120).collect();
+                    lines.push(format!("  - {field} ({ver}): {clipped}"));
+                }
+            }
+        }
+    }
+    lines.extend(format_hit_locations(hit));
     lines.join("\n") + "\n"
 }
 
@@ -2771,10 +3050,21 @@ mod tests {
         assert_eq!(
             build_fts_query("meridian december 19"),
             (
-                "\"meridian\" AND (\"dec\" OR \"december\") AND (\"19\" OR \"nineteen\")"
+                "\"meridian\" AND (((\"dec\" OR \"december\") AND (\"19\" OR \"nineteen\")) OR (\"12\" + \"19\"))"
                     .to_string(),
                 Some("meridian december 19".to_string())
             )
+        );
+        assert_eq!(
+            build_fts_query("october 8"),
+            (
+                "(((\"oct\" OR \"october\") AND (\"8\" OR \"eight\")) OR (\"10\" + \"08\") OR (\"10\" + \"8\"))".to_string(),
+                Some("october 8".to_string())
+            )
+        );
+        assert_eq!(
+            build_fts_query("\"oct 8\""),
+            ("\"oct 8\"".to_string(), None)
         );
         assert_eq!(
             build_fts_query("circuit fourteen"),
@@ -2822,7 +3112,7 @@ mod tests {
         assert_eq!(
             build_fts_query("Dec 19 2025"),
             (
-                "(\"dec\" OR \"december\") AND (\"19\" OR \"nineteen\") AND \"2025\"".to_string(),
+                "(((\"dec\" OR \"december\") AND (\"19\" OR \"nineteen\")) OR (\"12\" + \"19\")) AND \"2025\"".to_string(),
                 Some("dec 19 2025".to_string())
             )
         );
@@ -2874,5 +3164,28 @@ mod tests {
             build_jump_target("v.mp4", &json!({"type":"transcript","at_ms":6500})),
             "v.mp4#t=6.5s"
         );
+    }
+
+    #[test]
+    fn resolve_hit_id_prefix_and_ambiguity() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE segments(hit TEXT UNIQUE NOT NULL);")
+            .unwrap();
+        let h1 = "deadbeef00000000000000000000000000000000000000000000000000000001";
+        let h2 = "deadbeef00000000000000000000000000000000000000000000000000000002";
+        let h3 = "cafebabe00000000000000000000000000000000000000000000000000000003";
+        for h in [h1, h2, h3] {
+            c.execute("INSERT INTO segments(hit) VALUES (?1)", [h])
+                .unwrap();
+        }
+        assert_eq!(resolve_hit_id(&c, "CAFEBABE").unwrap(), h3);
+        assert!(resolve_hit_id(&c, "deadbeef")
+            .unwrap_err()
+            .to_string()
+            .contains("ambiguous"));
+        assert!(resolve_hit_id(&c, "11112222")
+            .unwrap_err()
+            .to_string()
+            .contains("not_found"));
     }
 }

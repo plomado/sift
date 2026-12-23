@@ -117,8 +117,12 @@ enum Action {
         #[arg(long)]
         human: bool,
     },
+    /// Explain why one hit matched, including plugin/version, rules, evidence, and locations
     Why {
         hit_id: String,
+        /// Print readable explanation instead of JSON
+        #[arg(long)]
+        human: bool,
     },
     Nearby {
         hit_id: String,
@@ -862,6 +866,7 @@ fn run() -> Result<(Option<String>, Value, i32)> {
     checkout_guard(&home)?;
     let registry = plugin::PluginRegistry::load(cli.plugin_dir.as_deref())?;
     if let Action::Index(opts) = cli.command {
+        let want_human = opts.human && !cli.json;
         let (v, code) = ingest::index(
             &home_raw,
             &home,
@@ -870,6 +875,9 @@ fn run() -> Result<(Option<String>, Value, i32)> {
             cli.work_dir.as_deref(),
             &registry,
         )?;
+        if want_human {
+            return Ok((Some(query::format_index_human(&v)), Value::Null, code));
+        }
         return Ok((None, v, code));
     }
     if let Action::Logs {
@@ -980,7 +988,13 @@ fn run() -> Result<(Option<String>, Value, i32)> {
             }
             v
         }
-        Action::Why { hit_id } => query::inspect(&c, &hit_id, None)?,
+        Action::Why { hit_id, human } => {
+            let v = query::inspect(&c, &hit_id, None)?;
+            if human && !cli.json {
+                human_out = Some(query::format_why_human(&v));
+            }
+            v
+        }
         Action::Nearby { hit_id, seconds } => query::inspect(&c, &hit_id, Some(seconds))?,
         Action::Similar {
             hit_id,

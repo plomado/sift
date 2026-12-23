@@ -132,9 +132,10 @@
         "--exclude <NAME_OR_REL_PATH> (repeatable)",
         "--all-files",
         "--debug",
-        "--stride-ms <100..3600000>"
+        "--stride-ms <100..3600000>",
+        "--human"
       ],
-      "output": "json"
+      "output": "json by default, text with --human (unless --json)"
     },
     {
       "name": "status",
@@ -232,7 +233,7 @@
       "name": "inspect",
       "needs_catalog": true,
       "summary": "Return full evidence, resolved paths, current/historical locations, attributes, and vector availability",
-      "args": ["<HIT_ID>", "--human"],
+      "args": ["<HIT_ID_OR_PREFIX>", "--human"],
       "output": "json by default, text with --human (unless --json)"
     },
     {
@@ -245,9 +246,9 @@
     {
       "name": "why",
       "needs_catalog": true,
-      "summary": "Return hit evidence provenance without resolving extra fields",
-      "args": ["<HIT_ID>"],
-      "output": "json"
+      "summary": "Return hit evidence provenance (accepts 8+ hex hit_id prefix)",
+      "args": ["<HIT_ID_OR_PREFIX>", "--human"],
+      "output": "json by default, text with --human (unless --json)"
     },
     {
       "name": "nearby",

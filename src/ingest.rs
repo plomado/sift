@@ -859,6 +859,9 @@ pub struct Index {
     debug: bool,
     #[arg(long,default_value_t=5000,value_parser=clap::value_parser!(u32).range(100..=3600000))]
     stride_ms: u32,
+    /// Print readable summary of indexed/upgraded/unchanged files and plugins run instead of JSON
+    #[arg(long)]
+    pub human: bool,
 }
 
 fn media(p: &Path) -> Option<&'static str> {
@@ -3016,6 +3019,7 @@ mod tests {
             all_files: false,
             debug: false,
             stride_ms: 5000,
+            human: false,
         }
     }
 

@@ -583,6 +583,67 @@ def main() -> None:
         rc, off_h, _ = _run([sift_bin, "--home", str(q4_home), "search", "--text", "warranty", "--human"], env=no_models_env)
         assert rc == 0 and "[offline]" in off_h and "[usb (offline)] scan_0042.txt" in off_h, off_h
 
+        # Q-T5: human index/why views, [hit: sha:] jump tags, 8-char hit_id prefix resolution,
+        # natural month+day date matching ("october 8"/"oct 8" -> "10/08/2025"), literal quotes,
+        # standalone "may" non-expansion, and stale default+opt-in external plugin IDs in --plugins hint.
+        q5_src = root / "q5_src"
+        q5_home = root / "q5_home"
+        q5_pdir = root / "q5_plugins"
+        for d in (q5_src, q5_home, q5_pdir):
+            d.mkdir(mode=0o700)
+        (q5_src / "auto_receipt.txt").write_text("Bayside Auto receipt Date: 10/08/2025 total 142.80\n", encoding="utf-8")
+        (q5_src / "flight_note.txt").write_text("Delta flight Depart: Oct 8, 2025 total 389.40\n", encoding="utf-8")
+        (q5_src / "may_note.txt").write_text("You may reschedule at any time\n", encoding="utf-8")
+        (q5_src / "numeric_may.txt").write_text("Invoice date 05/03/2025 balance 50.00\n", encoding="utf-8")
+
+        for pid, default_on in (("def_tag", True), ("opt_tag", False)):
+            ep = q5_pdir / f"{pid}.py"
+            ep.write_text(
+                "#!/usr/bin/env python3\nimport json, sys\n"
+                "VER = '1.0.0'\n"
+                "if len(sys.argv) > 1 and sys.argv[1] == '--manifest':\n"
+                f"    print(json.dumps({{'id':'{pid}','version':VER,'media':['document'],'enabled_by_default':{default_on}}}))\n"
+                "    raise SystemExit(0)\n"
+                "sys.stdin.readline()\n"
+                f"print(json.dumps({{'ok':{{'plugin_id':'{pid}','plugin_version':VER,'records':[{{'locator':{{'type':'tag','key':'k'}},'text':'{pid}_'+VER,'kinds':['unknown']}}]}}}}))\n",
+                encoding="utf-8",
+            )
+            os.chmod(ep, 0o700)
+
+        rc, q5_idx_h, q5_idx_e = _run(
+            [sift_bin, "--home", str(q5_home), "--plugin-dir", str(q5_pdir), "index", "--source", "q5", "--root", str(q5_src), "--plugins", "metadata,native_text,def_tag,opt_tag", "--human"],
+            env=no_models_env,
+        )
+        assert rc == 0 and q5_idx_h.startswith("Indexed:") and "plugins run:" in q5_idx_h, f"bad index --human: {q5_idx_h} {q5_idx_e}"
+
+        # Natural month+day matches numeric 10/08/2025; quoted '"oct 8"' stays literal; standalone "may" does not expand to 05/.
+        for qtxt in ("october 8", "oct 8"):
+            rc, q5_dh, _ = _run([sift_bin, "--home", str(q5_home), "search", "--text", qtxt, "--human"], env=no_models_env)
+            assert rc == 0 and "auto_receipt.txt" in q5_dh and "flight_note.txt" in q5_dh and "[hit:" in q5_dh and "sha:" in q5_dh, q5_dh
+        rc, q5_ql, _ = _run([sift_bin, "--home", str(q5_home), "search", "--text", '"oct 8"', "--human"], env=no_models_env)
+        assert rc == 0 and "flight_note.txt" in q5_ql and "auto_receipt.txt" not in q5_ql, q5_ql
+        rc, q5_may, _ = _run([sift_bin, "--home", str(q5_home), "search", "--text", "may", "--fields", "id,path"], env=no_models_env)
+        assert rc == 0 and {r[1] for r in json.loads(q5_may)["results"]} == {"may_note.txt"}, q5_may
+
+        # 8-char hit_id prefix works directly on why --human and inspect --human
+        hit_match = [ln for ln in q5_dh.splitlines() if "[hit:" in ln][0]
+        hit8 = hit_match.split("[hit:", 1)[1].split()[0]
+        assert len(hit8) == 8, hit_match
+        rc, q5_why_h, _ = _run([sift_bin, "--home", str(q5_home), "why", hit8, "--human"], env=no_models_env)
+        assert rc == 0 and q5_why_h.startswith("Why:") and "Evidence:" in q5_why_h, q5_why_h
+        rc, q5_ins_h, _ = _run([sift_bin, "--home", str(q5_home), "inspect", hit8, "--human"], env=no_models_env)
+        assert rc == 0 and q5_ins_h.startswith("Hit:") and "Indexed records" in q5_ins_h, q5_ins_h
+
+        # Bump both def_tag and opt_tag -> plugins --stale --human includes both in --plugins hint
+        for pid in ("def_tag", "opt_tag"):
+            ep = q5_pdir / f"{pid}.py"
+            ep.write_text(ep.read_text(encoding="utf-8").replace("VER = '1.0.0'", "VER = '2.0.0'"), encoding="utf-8")
+        rc, q5_st_h, _ = _run(
+            [sift_bin, "--home", str(q5_home), "--plugin-dir", str(q5_pdir), "plugins", "--stale", "--human"],
+            env=no_models_env,
+        )
+        assert rc == 0 and "--plugins" in q5_st_h and "def_tag" in q5_st_h.split("--plugins", 1)[1] and "opt_tag" in q5_st_h.split("--plugins", 1)[1], q5_st_h
+
         # 10. Originals untouched
         for name, old_sha in orig_hashes.items():
             assert _sha256(src / name) == old_sha, f"original modified: {name}"
