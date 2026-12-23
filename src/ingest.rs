@@ -2232,12 +2232,13 @@ pub fn index(
                                     req_app
                                         .iter()
                                         .filter(|pid| {
-                                            evs.get(*pid).is_some_and(|(st, old_ver)| {
-                                                st == "failed"
-                                                    && registry
-                                                        .active_version(pid)
-                                                        .is_some_and(|nv| nv != old_ver)
-                                            })
+                                            registry.is_external(pid)
+                                                && evs.get(*pid).is_some_and(|(st, old_ver)| {
+                                                    st == "failed"
+                                                        && registry
+                                                            .active_version(pid)
+                                                            .is_some_and(|nv| nv != old_ver)
+                                                })
                                         })
                                         .cloned()
                                         .collect()
@@ -2306,14 +2307,14 @@ pub fn index(
                                     .insert(rel.to_string(), ("unchanged".into(), vec![], None));
                             }
                         }
-                        (Some(_), _) => {
+                        (Some((old_s, _, _)), Some(cs)) if old_s != cs => {
                             would_edit += 1;
                             if edited_paths.len() < 20 {
                                 edited_paths.push(json!({"path": rel}));
                             }
                             per_path_action.insert(rel.to_string(), ("edit".into(), vec![], None));
                         }
-                        (None, _) => {
+                        (_, _) => {
                             would_add += 1;
                             if new_paths.len() < 20 {
                                 new_paths.push(json!({"path": rel}));

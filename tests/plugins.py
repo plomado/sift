@@ -992,10 +992,16 @@ def main() -> None:
         assert rc == 0 and "[p | replaced]" in r11_ins and "replaced, lost, or moved" in r11_ins, r11_ins
         rc, r11_as, _ = _run([sift_bin, "--home", str(q11_home), "asset", r11_s8, "--human"], env=no_models_env)
         assert rc == 0 and "[p | replaced]" in r11_as and "replaced, lost, or moved" in r11_as, r11_as
-        # Removing added.txt surfaces '· 1 removed' in index --human.
+        # Removing added.txt surfaces '· 1 removed' once; repeat full scan does not recount it,
+        # and deleted (non-replaced) historical hit keeps asset_state='lost' with no 'replaced' flag.
         (q11_src / "added.txt").unlink()
         rc, r11_rm, _ = _run([sift_bin, "--home", str(q11_home), "--plugin-dir", str(q11_pdir), "index", "--source", "p", "--root", str(q11_src), "--human"], env=no_models_env)
         assert rc == 0 and "· 1 removed" in r11_rm, r11_rm
+        rc, r11_rm2, _ = _run([sift_bin, "--home", str(q11_home), "--plugin-dir", str(q11_pdir), "index", "--source", "p", "--root", str(q11_src), "--human"], env=no_models_env)
+        assert rc == 0 and "removed" not in r11_rm2, r11_rm2
+        rc, r11_del_j, _ = _run([sift_bin, "--home", str(q11_home), "search", "--text", "New receipt line item", "--include-historical"], env=no_models_env)
+        dh = json.loads(r11_del_j)["hits"][0]
+        assert rc == 0 and dh["asset_state"] == "lost" and "replaced" not in dh["sources"][0], dh
         # Bumping a failed plugin-only file previews as would_upgrade instead of previously failed.
         po_p.write_text(
             "#!/usr/bin/env python3\nimport json, sys\nVER = '3.0.0'\n"

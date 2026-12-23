@@ -2249,8 +2249,14 @@ fn format_hit_locations(h: &Value) -> Vec<String> {
             for l in harr.iter().take(3) {
                 let alias = strip_control(l["alias"].as_str().unwrap_or("?"));
                 let path = strip_control(l["path"].as_str().unwrap_or("?"));
+                let rep_word = if l["replaced"].as_bool() == Some(true) {
+                    "replaced, "
+                } else {
+                    ""
+                };
                 let tag = match fmt_date_prefix(l["last_seen"].as_str()) {
-                    Some(d) => format!("{alias}, last seen {d}"),
+                    Some(d) => format!("{alias}, {rep_word}last seen {d}"),
+                    None if !rep_word.is_empty() => format!("{alias}, replaced"),
                     None => alias,
                 };
                 fitems.push(format!("[{tag}] {path}"));
@@ -3551,19 +3557,36 @@ fn select(
     let mut refs = std::collections::HashMap::<String, Vec<Value>>::new();
     let mut hist_refs = std::collections::HashMap::<String, Vec<Value>>::new();
     if !include_historical && has_obs {
-        let mut hstmt = c.prepare(
-            "SELECT o.hash, o.alias, o.path, o.last_seen FROM observations o
+        let hsql = if has_table(c, "files") {
+            "SELECT o.hash, o.alias, o.path, o.last_seen,
+                    CASE WHEN EXISTS(
+                        SELECT 1 FROM files f2
+                        WHERE f2.alias=o.alias AND f2.path=o.path AND f2.present=1
+                          AND f2.hash IS NOT NULL AND f2.hash!=o.hash
+                    ) THEN 1 ELSE 0 END AS replaced
+             FROM observations o
              WHERE o.status='historical' AND (?1 IS NULL OR o.alias=?1)
-             ORDER BY o.last_seen DESC, o.alias, o.path",
-        )?;
+             ORDER BY o.last_seen DESC, o.alias, o.path"
+        } else {
+            "SELECT o.hash, o.alias, o.path, o.last_seen, 0 AS replaced
+             FROM observations o
+             WHERE o.status='historical' AND (?1 IS NULL OR o.alias=?1)
+             ORDER BY o.last_seen DESC, o.alias, o.path"
+        };
+        let mut hstmt = c.prepare(hsql)?;
         let mut hrr = hstmt.query([&q.source])?;
         while let Some(r) = hrr.next()? {
-            hist_refs.entry(r.get(0)?).or_default().push(json!({
+            let replaced: i64 = r.get(4)?;
+            let mut entry = json!({
                 "alias": r.get::<_, String>(1)?,
                 "path": r.get::<_, String>(2)?,
                 "last_seen": r.get::<_, String>(3)?,
                 "observation_status": "historical"
-            }));
+            });
+            if replaced == 1 {
+                entry["replaced"] = json!(true);
+            }
+            hist_refs.entry(r.get(0)?).or_default().push(entry);
         }
     }
     if include_historical && has_obs {
@@ -4200,6 +4223,85 @@ mod tests {
             rep_h.contains("[replaced · last seen 2026-12-23]")
                 && rep_h.contains("[p (replaced, last seen 2026-12-23)] notes/a.md"),
             "{rep_h}"
+        );
+        // Mixed multi-location lost asset (1 replaced + 1 truly lost) + formerly replaced cue.
+        let mix_h = format_hits_human(&json!({
+            "hits": [{
+                "jump": "notes/a.md#L1-2", "media": "document", "kinds": ["unknown"],
+                "plugin_version": "native_text/3.1.0", "asset_state": "lost",
+                "sources": [
+                    {"alias":"p","path":"notes/a.md","observation_status":"historical","available":false,"last_seen":"2026-12-23T00:00:00Z","replaced":true},
+                    {"alias":"u","path":"bak/a.md","observation_status":"historical","available":false,"last_seen":"2026-12-22T00:00:00Z"}
+                ],
+                "historical_locations": [
+                    {"alias":"p","path":"notes/old.md","last_seen":"2026-12-21T00:00:00Z","replaced":true}
+                ],
+                "match_reason": "text match (all words)", "matched_excerpt": "old text"
+            }]
+        }));
+        assert!(
+            mix_h.contains("[lost · last seen 2026-12-23]")
+                && mix_h.contains("[p (replaced, last seen 2026-12-23)] notes/a.md")
+                && mix_h.contains("[u (lost, last seen 2026-12-22)] bak/a.md")
+                && mix_h.contains("formerly: [p, replaced, last seen 2026-12-21] notes/old.md"),
+            "{mix_h}"
+        );
+        let mix_ins = format_inspect_human(&json!({
+            "hit": {"jump":"notes/a.md","media":"document","kinds":["unknown"],"plugin_version":"native_text/3.1.0","hit_id":"h","asset_id":"a"},
+            "locations": {
+                "current": [],
+                "historical": [
+                    {"alias":"p","absolute_path":"/p/a.md","last_seen":"2026-12-23T00:00:00Z","replaced":true},
+                    {"alias":"u","absolute_path":"/u/a.md","last_seen":"2026-12-22T00:00:00Z"}
+                ]
+            }
+        }));
+        assert!(
+            mix_ins.contains("replaced, lost, or moved")
+                && mix_ins.contains("[p | replaced]")
+                && mix_ins.contains("[u | lost]"),
+            "{mix_ins}"
+        );
+        let mix_as = format_asset_human(&json!({
+            "asset_id":"a","media":"document","policy":"extract-3:false:false:5000",
+            "locations": {
+                "current": [],
+                "historical": [
+                    {"alias":"p","absolute_path":"/p/a.md","last_seen":"2026-12-23T00:00:00Z","replaced":true},
+                    {"alias":"u","absolute_path":"/u/a.md","last_seen":"2026-12-22T00:00:00Z"}
+                ]
+            }
+        }));
+        assert!(
+            mix_as.contains("replaced, lost, or moved")
+                && mix_as.contains("[p | replaced]")
+                && mix_as.contains("[u | lost]"),
+            "{mix_as}"
+        );
+        // >10-item truncation + strip_control on new_paths / edited_paths
+        let twelve_new: Vec<Value> = (0..12)
+            .map(|i| json!({"path": format!("new\x1b_{i}.txt")}))
+            .collect();
+        let twelve_edit: Vec<Value> = (0..12)
+            .map(|i| json!({"path": format!("edit\n_{i}.md")}))
+            .collect();
+        let dr_trunc = format_index_human(&json!({
+            "dry_run": true, "selected_count": 24, "elapsed_ms": 2, "counts": {},
+            "catalog_preview": {
+                "would_index": 24, "would_add": 12, "would_edit": 12,
+                "would_upgrade": 0, "unchanged": 0, "previous_failed": 0,
+                "new_paths": twelve_new, "edited_paths": twelve_edit,
+                "upgrade_by_plugin": {}, "upgrade_paths": [], "failed_paths": []
+            }
+        }));
+        assert!(
+            dr_trunc.contains("new (12):")
+                && dr_trunc.contains("edited (12):")
+                && dr_trunc.contains("new_0.txt")
+                && dr_trunc.contains("edit_0.md")
+                && !dr_trunc.contains('\x1b')
+                && dr_trunc.matches("... (2 more)").count() == 2,
+            "{dr_trunc}"
         );
         assert_eq!(
             build_fts_query("$1,840.00"),
