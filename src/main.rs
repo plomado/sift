@@ -14,6 +14,7 @@ use std::{
 mod agent;
 mod http;
 mod ingest;
+mod plugin;
 mod query;
 mod storage;
 use query::Search;
@@ -45,6 +46,9 @@ struct Cli {
     /// Local 0700 working directory for --storage staged (defaults to ~/.local/share/plomado/sift-stage/<hash>)
     #[arg(long, global = true, env = "SIFT_WORK_DIR")]
     work_dir: Option<PathBuf>,
+    /// Optional directory containing external executable plugins (non-symlink, non-group/world-writable)
+    #[arg(long, global = true, env = "SIFT_PLUGIN_DIR")]
+    plugin_dir: Option<PathBuf>,
     /// Machine output (the default in this release; wraps guide when passed)
     #[arg(long, global = true)]
     json: bool,
@@ -63,6 +67,12 @@ enum Action {
     Examples,
     /// Check offline worker dependencies without opening an archive
     Doctor,
+    /// List core, optional probationary, and external plugins (and stale counts with --home)
+    Plugins {
+        /// Report only plugins with stale indexed assets needing selective upgrade
+        #[arg(long)]
+        stale: bool,
+    },
     /// Index one explicit directory. Reuse the same flags to resume.
     Index(ingest::Index),
     Status,
@@ -301,6 +311,78 @@ fn migrate_v2_to_v3(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn migrate_v3_to_v4(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "ALTER TABLE asset_attributes ADD COLUMN plugin_id TEXT NOT NULL DEFAULT '';
+         ALTER TABLE asset_attributes ADD COLUMN plugin_version TEXT NOT NULL DEFAULT '';
+         ALTER TABLE segments ADD COLUMN plugin_id TEXT NOT NULL DEFAULT '';
+         ALTER TABLE segments ADD COLUMN plugin_version TEXT NOT NULL DEFAULT '';
+         ALTER TABLE segments ADD COLUMN vector_plugin_version TEXT;
+         CREATE TABLE IF NOT EXISTS plugin_records(
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             hash TEXT NOT NULL REFERENCES assets,
+             plugin_id TEXT NOT NULL,
+             plugin_version TEXT NOT NULL,
+             locator TEXT NOT NULL,
+             status TEXT NOT NULL CHECK(status IN ('ok','empty','failed','not_applicable')),
+             metadata_json TEXT NOT NULL,
+             text_body TEXT NOT NULL DEFAULT '',
+             kinds TEXT NOT NULL DEFAULT '[]',
+             evidence TEXT NOT NULL DEFAULT '[]',
+             produced_at TEXT NOT NULL,
+             UNIQUE(hash,plugin_id,locator));
+         CREATE INDEX IF NOT EXISTS plugin_records_by_hash ON plugin_records(hash,plugin_id);
+         CREATE INDEX IF NOT EXISTS plugin_records_by_plugin_ver ON plugin_records(plugin_id,plugin_version);",
+    )?;
+    let now = storage::now_iso();
+    let mut attr_rows = Vec::new();
+    {
+        let mut st = tx.prepare("SELECT hash, attribute, extractor FROM asset_attributes")?;
+        let mut rr = st.query([])?;
+        while let Some(r) = rr.next()? {
+            attr_rows.push((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ));
+        }
+    }
+    for (hash, attribute, extractor) in attr_rows {
+        let (pid, pver) = plugin::legacy_extractor_to_plugin(&extractor, &attribute);
+        tx.execute(
+            "UPDATE asset_attributes SET plugin_id=?1, plugin_version=?2 WHERE hash=?3 AND attribute=?4",
+            params![pid, pver, hash, attribute],
+        )?;
+    }
+    tx.execute(
+        "UPDATE segments SET
+            plugin_id = CASE method
+                WHEN 'ocr' THEN 'ocr'
+                WHEN 'native_text' THEN 'native_text'
+                ELSE 'metadata'
+            END,
+            plugin_version = CASE method
+                WHEN 'ocr' THEN 'ocr/1.0.0'
+                WHEN 'native_text' THEN 'native_text/3.0.0'
+                ELSE 'metadata/1.0.0'
+            END,
+            vector_plugin_version = CASE WHEN vector IS NOT NULL THEN 'visual_embed/1.0.0' ELSE NULL END
+         WHERE plugin_id = ''",
+        [],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO plugin_records(hash,plugin_id,plugin_version,locator,status,metadata_json,text_body,kinds,evidence,produced_at)
+         SELECT s.hash, s.plugin_id, s.plugin_version, s.locator, 'ok', '{}',
+                COALESCE(w.body, ''), COALESCE(s.kinds, '[]'), COALESCE(s.evidence, '[]'), ?1
+         FROM segments s LEFT JOIN words w ON w.rowid = s.id",
+        [&now],
+    )?;
+    tx.execute_batch("PRAGMA user_version=4;")?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn open(home: &Path, write: bool) -> Result<Connection> {
     let db = home.join("catalog.sqlite3");
     ensure!(!db.is_symlink(), "refusing symlink catalog");
@@ -317,7 +399,8 @@ fn open(home: &Path, write: bool) -> Result<Connection> {
         bail!("catalog unavailable: catalog is still initializing");
     }
     ensure!(
-        version == 3
+        version == 4
+            || version == 3
             || version == 2
             || version == 1
             || (version == 0 && write && scalar(&conn, "SELECT count(*) FROM sqlite_master")? == 0),
@@ -330,8 +413,12 @@ fn open(home: &Path, write: bool) -> Result<Connection> {
         } else if version == 1 {
             migrate_v1_to_v2(&conn)?;
             migrate_v2_to_v3(&conn)?;
+            migrate_v3_to_v4(&conn)?;
         } else if version == 2 {
             migrate_v2_to_v3(&conn)?;
+            migrate_v3_to_v4(&conn)?;
+        } else if version == 3 {
+            migrate_v3_to_v4(&conn)?;
         }
     }
     Ok(conn)
@@ -462,6 +549,7 @@ fn run_batch(
     input: &str,
     worker: &mut Option<Worker>,
     logs_source_db: &str,
+    registry: &plugin::PluginRegistry,
 ) -> Result<Value> {
     use std::io::Read;
     let mut reader: Box<dyn BufRead> = if input == "-" {
@@ -592,7 +680,15 @@ fn run_batch(
                     )?
                 }
                 "duplicates" => query::duplicates(c)?,
-                "capabilities" => agent::capabilities(),
+                "capabilities" => agent::capabilities(registry),
+                "plugins" => {
+                    let stale_only = match obj.remove("stale") {
+                        None | Some(Value::Null) => false,
+                        Some(Value::Bool(b)) => b,
+                        Some(_) => bail!("invalid: stale must be a boolean"),
+                    };
+                    query::plugins(Some(c), registry, stale_only)?
+                }
                 "schema" => agent::schema()?,
                 "examples" => agent::examples(),
                 "search" => {
@@ -680,7 +776,18 @@ fn run() -> Result<(Option<String>, Value, i32)> {
             }
             return Ok((Some(agent::GUIDE_TEXT.to_string()), Value::Null, 0));
         }
-        Action::Capabilities => return Ok((None, agent::capabilities(), 0)),
+        Action::Capabilities => {
+            let reg = plugin::PluginRegistry::load(cli.plugin_dir.as_deref())?;
+            return Ok((None, agent::capabilities(&reg), 0));
+        }
+        Action::Plugins { stale } if cli.home.is_none() => {
+            ensure!(
+                !stale,
+                "invalid: --stale requires --home to inspect indexed plugin versions"
+            );
+            let reg = plugin::PluginRegistry::load(cli.plugin_dir.as_deref())?;
+            return Ok((None, query::plugins(None, &reg, false)?, 0));
+        }
         Action::Schema => return Ok((None, agent::schema()?, 0)),
         Action::Examples => return Ok((None, agent::examples(), 0)),
         Action::Doctor => {
@@ -708,9 +815,16 @@ fn run() -> Result<(Option<String>, Value, i32)> {
         .context("specify --home")?;
     let home = canonical_new(&home_raw)?;
     checkout_guard(&home)?;
+    let registry = plugin::PluginRegistry::load(cli.plugin_dir.as_deref())?;
     if let Action::Index(opts) = cli.command {
-        let (v, code) =
-            ingest::index(&home_raw, &home, opts, cli.storage, cli.work_dir.as_deref())?;
+        let (v, code) = ingest::index(
+            &home_raw,
+            &home,
+            opts,
+            cli.storage,
+            cli.work_dir.as_deref(),
+            &registry,
+        )?;
         return Ok((None, v, code));
     }
     if let Action::Logs {
@@ -754,6 +868,7 @@ fn run() -> Result<(Option<String>, Value, i32)> {
     c.execute_batch("BEGIN")?;
     let mut worker: Option<Worker> = None;
     let value = match cli.command {
+        Action::Plugins { stale } => query::plugins(Some(&c), &registry, stale)?,
         Action::Status => query::status(&c)?,
         Action::Stats => agent::stats(&c)?,
         Action::Duplicates => query::duplicates(&c)?,
@@ -812,7 +927,7 @@ fn run() -> Result<(Option<String>, Value, i32)> {
                 .collect();
             render_contact_sheet(&c, &list, &out, cols, thumb, &mut worker)?
         }
-        Action::Batch { input } => run_batch(&c, &input, &mut worker, batch_source_db)?,
+        Action::Batch { input } => run_batch(&c, &input, &mut worker, batch_source_db, &registry)?,
         Action::Serve { port } => {
             drop(c);
             http::serve(&read_dir, port)?;
@@ -858,12 +973,16 @@ mod tests {
     fn new_catalog_has_fts_and_revision() {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(include_str!("schema.sql")).unwrap();
-        assert_eq!(scalar(&c, "PRAGMA user_version").unwrap(), 3);
+        assert_eq!(scalar(&c, "PRAGMA user_version").unwrap(), 4);
         assert_eq!(scalar(&c, "SELECT n FROM revision").unwrap(), 0);
         assert_eq!(scalar(&c, "SELECT count(*) FROM words").unwrap(), 0);
         assert_eq!(scalar(&c, "SELECT count(*) FROM observations").unwrap(), 0);
         assert_eq!(
             scalar(&c, "SELECT count(*) FROM asset_attributes").unwrap(),
+            0
+        );
+        assert_eq!(
+            scalar(&c, "SELECT count(*) FROM plugin_records").unwrap(),
             0
         );
         assert_eq!(scalar(&c, "SELECT count(*) FROM runtime_logs").unwrap(), 0);
@@ -914,5 +1033,44 @@ mod tests {
         migrate_v2_to_v3(&c).unwrap();
         assert_eq!(scalar(&c, "PRAGMA user_version").unwrap(), 3);
         assert_eq!(scalar(&c, "SELECT count(*) FROM runtime_logs").unwrap(), 0);
+        c.execute(
+            "INSERT INTO segments(hash,hit,locator,kinds,method,evidence,vector) VALUES('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','h1','{\"type\":\"image\"}','[\"receipt\"]','ocr','[]',X'0000803F')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO words(rowid,body) VALUES(1,'sample ocr text')",
+            [],
+        )
+        .unwrap();
+        migrate_v3_to_v4(&c).unwrap();
+        assert_eq!(scalar(&c, "PRAGMA user_version").unwrap(), 4);
+        let ocr_ver: String = c
+            .query_row(
+                "SELECT plugin_version FROM asset_attributes WHERE attribute='ocr'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ocr_ver, "ocr/1.0.0");
+        let seg_ver: (String, String, Option<String>) = c
+            .query_row(
+                "SELECT plugin_id, plugin_version, vector_plugin_version FROM segments WHERE hit='h1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            seg_ver,
+            (
+                "ocr".into(),
+                "ocr/1.0.0".into(),
+                Some("visual_embed/1.0.0".into())
+            )
+        );
+        assert_eq!(
+            scalar(&c, "SELECT count(*) FROM plugin_records WHERE plugin_id='ocr' AND plugin_version='ocr/1.0.0'").unwrap(),
+            1
+        );
     }
 }

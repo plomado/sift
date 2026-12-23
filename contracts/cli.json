@@ -89,6 +89,13 @@
       "output": "json"
     },
     {
+      "name": "plugins",
+      "needs_catalog": false,
+      "summary": "List core, optional probationary, and external plugins (with indexed/stale counts when --home is given)",
+      "args": ["--stale", "--plugin-dir <DIR>"],
+      "output": "json"
+    },
+    {
       "name": "doctor",
       "needs_catalog": false,
       "summary": "Probe Python worker, Tesseract OCR, and ONNX visual models",
@@ -166,6 +173,7 @@
         "--kind <receipt|legal|invoice|email|spreadsheet|structured|webpage|archive|unknown>",
         "--media <photo|video|document|email|archive>",
         "--source <ALIAS>",
+        "--plugin <PLUGIN_ID>",
         "--year <1..9999>",
         "--from <YYYY-MM-DD>",
         "--until <YYYY-MM-DD>",
@@ -191,7 +199,10 @@
         "source",
         "observation_status",
         "at_ms",
+        "at_s",
         "page",
+        "plugin",
+        "plugin_version",
         "excerpt",
         "total_candidate",
         "gps",
@@ -255,6 +266,7 @@
       "supported_ops": [
         "status",
         "stats",
+        "plugins",
         "logs",
         "duplicates",
         "search",

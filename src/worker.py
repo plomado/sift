@@ -1001,7 +1001,8 @@ def extract(path, media, ocr, embed, stride, native_text=True):
     elif path.suffix.lower() == ".pdf":
         import pypdfium2 as pdf
 
-        with pdf.PdfDocument(str(path)) as doc:
+        doc = pdf.PdfDocument(str(path))
+        try:
             if len(doc) > 300:
                 raise ValueError("page_limit")
             for n in range(len(doc)):
@@ -1014,6 +1015,8 @@ def extract(path, media, ocr, embed, stride, native_text=True):
                     method = "ocr"
                 parts.append(segment(dict(type="page", page=n + 1), text, method))
                 page.close()
+        finally:
+            doc.close()
         if len(parts) > 1:
             combined = "\n\n".join(p["text"] for p in parts if p["text"].strip())
             if combined.strip():
@@ -1135,7 +1138,8 @@ def render_tile(item, thumb):
             import pypdfium2 as pdf
 
             page_idx = max(0, int(loc.get("page") or 1) - 1)
-            with pdf.PdfDocument(str(path)) as doc:
+            doc = pdf.PdfDocument(str(path))
+            try:
                 if page_idx < len(doc):
                     page = doc[page_idx]
                     scale = min(1.5, max(0.5, thumb / max(page.get_size())))
@@ -1144,6 +1148,8 @@ def render_tile(item, thumb):
                     im = ImageOps.fit(
                         rendered, (thumb, thumb), method=Image.Resampling.BICUBIC
                     )
+            finally:
+                doc.close()
     missing = im is None
     if im is None:
         im = Image.new("RGB", (thumb, thumb), (242, 242, 245))

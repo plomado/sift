@@ -44,6 +44,9 @@ pub struct Search {
     media: Option<String>,
     #[arg(long)]
     source: Option<String>,
+    /// Filter hits to those produced by a specific plugin ID
+    #[arg(long)]
+    plugin: Option<String>,
     #[arg(long)]
     year: Option<u32>,
     #[arg(long)]
@@ -167,6 +170,9 @@ fn validate(q: &Search) -> Result<()> {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
             "invalid source"
         );
+    }
+    if let Some(p) = &q.plugin {
+        ensure!(plugin::valid_plugin_id(p), "invalid plugin filter");
     }
     ensure!(
         matches!(
@@ -364,7 +370,10 @@ const VALID_FIELDS: &[&str] = &[
     "source",
     "observation_status",
     "at_ms",
+    "at_s",
     "page",
+    "plugin",
+    "plugin_version",
     "excerpt",
     "total_candidate",
     "gps",
@@ -453,7 +462,14 @@ fn project_hit(hit: &Value, fields: &[String], has_vec: bool) -> Vec<Value> {
                 .cloned()
                 .unwrap_or(Value::Null),
             "at_ms" => hit["locator"].get("at_ms").cloned().unwrap_or(Value::Null),
+            "at_s" => hit["locator"]
+                .get("at_ms")
+                .and_then(|v| v.as_f64())
+                .map(|ms| json!((ms / 10.0).round() / 100.0))
+                .unwrap_or(Value::Null),
             "page" => hit["locator"].get("page").cloned().unwrap_or(Value::Null),
+            "plugin" => hit.get("plugin_id").cloned().unwrap_or(Value::Null),
+            "plugin_version" => hit.get("plugin_version").cloned().unwrap_or(Value::Null),
             "excerpt" => text_ev
                 .and_then(|e| e.get("excerpt"))
                 .cloned()
@@ -669,14 +685,100 @@ fn asset_locations(c: &Connection, hash: &str) -> Result<Value> {
     Ok(json!({ "current": current, "historical": historical }))
 }
 
+fn plugin_records_for_asset(c: &Connection, hash: &str) -> Result<Vec<Value>> {
+    if !has_table(c, "plugin_records") {
+        return Ok(vec![]);
+    }
+    let mut st = c.prepare(
+        "SELECT plugin_id, plugin_version, locator, status, metadata_json, kinds, produced_at
+         FROM plugin_records WHERE hash=?1 ORDER BY plugin_id ASC, locator ASC",
+    )?;
+    let mut rows = st.query([hash])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let loc: Value = serde_json::from_str(&r.get::<_, String>(2)?)
+            .unwrap_or_else(|_| json!({"raw": "invalid"}));
+        let meta: Value =
+            serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_else(|_| json!({}));
+        let kinds: Value =
+            serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_else(|_| json!([]));
+        out.push(json!({
+            "plugin_id": r.get::<_, String>(0)?,
+            "plugin_version": r.get::<_, String>(1)?,
+            "locator": loc,
+            "status": r.get::<_, String>(3)?,
+            "metadata": meta,
+            "kinds": kinds,
+            "produced_at": r.get::<_, String>(6)?
+        }));
+    }
+    Ok(out)
+}
+
+pub fn plugins(
+    c: Option<&Connection>,
+    registry: &plugin::PluginRegistry,
+    stale_only: bool,
+) -> Result<Value> {
+    let mut list_out = Vec::new();
+    for spec in registry.list() {
+        let mut entry = serde_json::to_value(spec)?;
+        let mut version_counts = serde_json::Map::new();
+        let mut stale_assets: i64 = 0;
+        let mut indexed_assets: i64 = 0;
+        if let Some(conn) = c {
+            if has_table(conn, "asset_attributes") {
+                let mut st = conn.prepare(
+                    "SELECT CASE WHEN plugin_version!='' THEN plugin_version ELSE extractor END, count(*)
+                     FROM asset_attributes
+                     WHERE (plugin_id=?1 OR (plugin_id='' AND attribute=?1)) AND status='populated'
+                     GROUP BY 1 ORDER BY 1",
+                )?;
+                let mut rr = st.query([&spec.id])?;
+                while let Some(r) = rr.next()? {
+                    let ver: String = r.get(0)?;
+                    let cnt: i64 = r.get(1)?;
+                    indexed_assets += cnt;
+                    if ver != spec.version {
+                        stale_assets += cnt;
+                    }
+                    version_counts.insert(ver, json!(cnt));
+                }
+            }
+        }
+        if stale_only && stale_assets == 0 {
+            continue;
+        }
+        if c.is_some() {
+            entry["indexed_assets"] = json!(indexed_assets);
+            entry["stale_assets"] = json!(stale_assets);
+            entry["indexed_by_version"] = Value::Object(version_counts);
+        }
+        list_out.push(entry);
+    }
+    Ok(json!({
+        "plugin_dir": registry.plugin_dir(),
+        "stale_only": stale_only,
+        "plugins": list_out,
+        "refused_unproven": ingest::UNSUPPORTED_ATTRS
+    }))
+}
+
 fn asset_attributes_value(c: &Connection, hash: &str) -> Result<Value> {
     let mut populated = Vec::new();
     let mut all = serde_json::Map::new();
     if has_table(c, "asset_attributes") {
-        let mut st = c.prepare(
-            "SELECT attribute, status, extractor, updated_at, detail
-             FROM asset_attributes WHERE hash=?1 ORDER BY attribute",
-        )?;
+        let has_plugin_cols = c
+            .prepare("SELECT plugin_id, plugin_version FROM asset_attributes LIMIT 0")
+            .is_ok();
+        let sql = if has_plugin_cols {
+            "SELECT attribute, status, extractor, updated_at, detail, plugin_id, plugin_version
+             FROM asset_attributes WHERE hash=?1 ORDER BY attribute"
+        } else {
+            "SELECT attribute, status, extractor, updated_at, detail, '', ''
+             FROM asset_attributes WHERE hash=?1 ORDER BY attribute"
+        };
+        let mut st = c.prepare(sql)?;
         let mut rows = st.query([hash])?;
         while let Some(r) = rows.next()? {
             let attr: String = r.get(0)?;
@@ -684,6 +786,13 @@ fn asset_attributes_value(c: &Connection, hash: &str) -> Result<Value> {
             let extractor: String = r.get(2)?;
             let updated_at: String = r.get(3)?;
             let detail: Option<String> = r.get(4)?;
+            let raw_pid: String = r.get(5)?;
+            let raw_pver: String = r.get(6)?;
+            let (pid, pver) = if raw_pid.is_empty() || raw_pver.is_empty() {
+                plugin::legacy_extractor_to_plugin(&extractor, &attr)
+            } else {
+                (raw_pid, raw_pver)
+            };
             if status == "populated" {
                 populated.push(Value::String(attr.clone()));
             }
@@ -692,6 +801,8 @@ fn asset_attributes_value(c: &Connection, hash: &str) -> Result<Value> {
                 json!({
                     "status": status,
                     "extractor": extractor,
+                    "plugin_id": pid,
+                    "plugin_version": pver,
                     "updated_at": updated_at,
                     "detail": detail
                 }),
@@ -708,22 +819,22 @@ fn asset_attributes_value(c: &Connection, hash: &str) -> Result<Value> {
             populated.push(json!("native_text"));
             all.insert(
                 "metadata".into(),
-                json!({"status": "populated", "extractor": "metadata-1"}),
+                json!({"status": "populated", "extractor": "metadata-1", "plugin_id": "metadata", "plugin_version": plugin::PLUGIN_METADATA_VER}),
             );
             all.insert(
                 "native_text".into(),
-                json!({"status": "populated", "extractor": "extract-3"}),
+                json!({"status": "populated", "extractor": "extract-3", "plugin_id": "native_text", "plugin_version": plugin::PLUGIN_NATIVE_TEXT_VER}),
             );
             if p.split(':').nth(1) == Some("true") {
                 populated.push(json!("ocr"));
                 all.insert(
                     "ocr".into(),
-                    json!({"status": "populated", "extractor": "tesseract-eng-1"}),
+                    json!({"status": "populated", "extractor": "tesseract-eng-1", "plugin_id": "ocr", "plugin_version": "ocr/1.0.0"}),
                 );
             }
             if p.split(':').nth(2) == Some("true") {
                 populated.push(json!("visual_embed"));
-                all.insert("visual_embed".into(), json!({"status": "populated", "extractor": "clip-vit-base-patch32-int8-6b7c523-pre1"}));
+                all.insert("visual_embed".into(), json!({"status": "populated", "extractor": "clip-vit-base-patch32-int8-6b7c523-pre1", "plugin_id": "visual_embed", "plugin_version": plugin::PLUGIN_VISUAL_EMBED_VER}));
             }
         }
     }
@@ -791,6 +902,7 @@ pub fn asset(c: &Connection, sha_or_prefix: &str) -> Result<Value> {
     }
     let locations = asset_locations(c, &hash)?;
     let attributes = asset_attributes_value(c, &hash)?;
+    let plugin_records = plugin_records_for_asset(c, &hash)?;
     Ok(json!({
         "asset_id": hash,
         "media": media,
@@ -798,6 +910,7 @@ pub fn asset(c: &Connection, sha_or_prefix: &str) -> Result<Value> {
         "captured_at": captured,
         "gps": gps,
         "attributes": attributes,
+        "plugin_records": plugin_records,
         "locations": locations,
         "segments": segments
     }))
@@ -836,6 +949,7 @@ pub fn inspect_full(c: &Connection, id: &str) -> Result<Value> {
     if let Some(hash) = v["hit"]["asset_id"].as_str().map(str::to_string) {
         v["locations"] = asset_locations(c, &hash)?;
         v["attributes"] = asset_attributes_value(c, &hash)?;
+        v["plugin_records"] = Value::Array(plugin_records_for_asset(c, &hash)?);
     }
     Ok(v)
 }
@@ -1005,6 +1119,32 @@ pub fn inspect(c: &Connection, id: &str, seconds: Option<u32>) -> Result<Value> 
     }
 }
 
+fn build_fts_query(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        if !inner.trim().is_empty() {
+            return (format!("\"{}\"", inner.replace('"', "\"\"")), None);
+        }
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.len() <= 1 {
+        let escaped = trimmed.replace('"', "\"\"");
+        return (format!("\"{escaped}\""), None);
+    }
+    let expr = tokens
+        .iter()
+        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let phrase_lower = tokens
+        .iter()
+        .map(|t| t.to_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (expr, Some(phrase_lower))
+}
+
 fn select(
     c: &Connection,
     q: &Search,
@@ -1070,10 +1210,13 @@ fn select(
             }));
         }
     }
-    let phrase = q
-        .text
-        .as_ref()
-        .map(|s| format!("\"{}\"", s.replace('"', "\"\"")));
+    let (phrase, phrase_boost) = match q.text.as_deref() {
+        Some(raw) => {
+            let (expr, boost) = build_fts_query(raw);
+            (Some(expr), boost)
+        }
+        None => (None, None),
+    };
     let (fields, restriction) = if phrase.is_some() {
         (
             "snippet(words,0,'','','…',24),bm25(words)",
@@ -1082,13 +1225,30 @@ fn select(
     } else {
         ("substr(words.body,1,220),0", "?1 IS NULL")
     };
-    let sql=format!("SELECT a.hash,a.media,a.captured,a.lat,a.lon,s.hit,s.locator,s.kinds,s.method,s.evidence,s.vector,{fields}
+    let has_plugin_cols = c
+        .prepare("SELECT plugin_id, plugin_version, vector_plugin_version FROM segments LIMIT 0")
+        .is_ok();
+    let (plugin_cols, plugin_filter) = if has_plugin_cols {
+        (
+            "s.plugin_id,s.plugin_version,s.vector_plugin_version",
+            "(?8 IS NULL OR s.plugin_id=?8)",
+        )
+    } else {
+        (
+            "CASE s.method WHEN 'ocr' THEN 'ocr' WHEN 'native_text' THEN 'native_text' ELSE 'metadata' END,CASE s.method WHEN 'ocr' THEN 'ocr/1.0.0' WHEN 'native_text' THEN 'native_text/3.0.0' ELSE 'metadata/1.0.0' END,NULL",
+            "?8 IS NULL",
+        )
+    };
+    let sql = format!(
+        "SELECT a.hash,a.media,a.captured,a.lat,a.lon,s.hit,s.locator,s.kinds,s.method,s.evidence,s.vector,{fields},{plugin_cols},CASE WHEN ?9 IS NOT NULL AND instr(lower(words.body), ?9) > 0 THEN 1 ELSE 0 END
       FROM words JOIN segments s ON s.id=words.rowid JOIN assets a ON a.hash=s.hash WHERE {restriction}
       AND (?2 IS NULL OR a.media=?2) AND (?3 IS NULL OR substr(a.captured,1,4)=?3)
       AND (?4 IS NULL OR substr(a.captured,1,10)>=?4)
       AND (?5 IS NULL OR substr(a.captured,1,10)<?5)
       AND (?6 IS NULL OR s.hit=?6)
-      AND (?7 IS NULL OR EXISTS(SELECT 1 FROM json_each(s.kinds) WHERE value=?7))");
+      AND (?7 IS NULL OR EXISTS(SELECT 1 FROM json_each(s.kinds) WHERE value=?7))
+      AND {plugin_filter}"
+    );
     let mut st = c.prepare(&sql)?;
     let mut rows = st.query(params![
         phrase,
@@ -1097,7 +1257,9 @@ fn select(
         q.from,
         q.until,
         id,
-        q.kind
+        q.kind,
+        q.plugin,
+        phrase_boost
     ])?;
     let mut items = Vec::new();
     while let Some(r) = rows.next()? {
@@ -1110,7 +1272,27 @@ fn select(
         let loc: Value = serde_json::from_str(&r.get::<_, String>(6)?)?;
         let kinds: Value = serde_json::from_str(&r.get::<_, String>(7)?)?;
         let mut ev: Vec<Value> = serde_json::from_str(&r.get::<_, String>(9)?)?;
-        let mut score = -r.get::<_, f64>(12)?;
+        let method_s: String = r.get(8)?;
+        let raw_pid: String = r.get(13)?;
+        let raw_pver: String = r.get(14)?;
+        let vec_pver: Option<String> = r.get(15)?;
+        let exact_phrase_hit: i64 = r.get(16)?;
+        let seg_plugin_id = if raw_pid.is_empty() {
+            match method_s.as_str() {
+                "ocr" => "ocr".to_string(),
+                "native_text" => "native_text".to_string(),
+                _ => "metadata".to_string(),
+            }
+        } else {
+            raw_pid
+        };
+        let seg_plugin_ver = if raw_pver.is_empty() {
+            plugin::legacy_extractor_to_plugin("extract-3", &seg_plugin_id).1
+        } else {
+            raw_pver
+        };
+        // Decoupled query-time scoring: base BM25 + exact contiguous phrase boost.
+        let mut score = -r.get::<_, f64>(12)? + if exact_phrase_hit == 1 { 2.0 } else { 0.0 };
         if let Some((anchor, window)) = nearby {
             if let Some(t) = anchor["locator"]["at_ms"].as_i64() {
                 if anchor["asset_id"] != hash {
@@ -1163,15 +1345,21 @@ fn select(
                 .zip(vec)
                 .map(|(v, x)| f64::from(f32::from_le_bytes(*v) * x))
                 .sum();
-            ev.push(json!({"field":"visual","method":"visual","version":"clip-vit-base-patch32-int8-6b7c523-pre1","score":score,"score_type":"cosine"}));
+            let v_ver = vec_pver
+                .as_deref()
+                .unwrap_or(plugin::PLUGIN_VISUAL_EMBED_VER);
+            ev.push(json!({"field":"visual","method":"visual","plugin_id":"visual_embed","version":v_ver,"score":score,"score_type":"cosine"}));
         }
         let snippet: String = r.get(11)?;
         if !snippet.is_empty() {
-            ev.push(json!({"field":"text","method":r.get::<_,String>(8)?,"version":"extract-3","excerpt":snippet.chars().take(750).collect::<String>()}));
+            ev.push(json!({"field":"text","method":method_s,"plugin_id":seg_plugin_id,"version":seg_plugin_ver,"excerpt":snippet.chars().take(750).collect::<String>()}));
         }
         ev.push(json!({"method":"metadata","field":"locator","version":"1","value":loc}));
-        let data = json!({"hit_id":hit,"asset_id":hash,"segment_id":hit,"media":r.get::<_,String>(1)?,"sources":paths,
-             "captured_at":captured,"kinds":kinds,"locator":loc,"evidence":ev});
+        let mut data = json!({"hit_id":hit,"asset_id":hash,"segment_id":hit,"media":r.get::<_,String>(1)?,"sources":paths,
+             "captured_at":captured,"kinds":kinds,"locator":loc,"plugin_id":seg_plugin_id,"plugin_version":seg_plugin_ver,"evidence":ev});
+        if let Some(vp) = vec_pver {
+            data["vector_plugin_version"] = Value::String(vp);
+        }
         items.push((score, captured, hit, data))
     }
     items.sort_by(|a, b| {
@@ -1211,5 +1399,30 @@ mod tests {
                 .unwrap()
         )
         .is_ok());
+    }
+    #[test]
+    fn multiword_fts_and_quoted_phrase() {
+        assert_eq!(
+            build_fts_query("meridian december 19"),
+            (
+                "\"meridian\" AND \"december\" AND \"19\"".to_string(),
+                Some("meridian december 19".to_string())
+            )
+        );
+        assert_eq!(
+            build_fts_query("\"renewal deadline\""),
+            ("\"renewal deadline\"".to_string(), None)
+        );
+        assert_eq!(
+            build_fts_query("foo OR NOT bar"),
+            (
+                "\"foo\" AND \"OR\" AND \"NOT\" AND \"bar\"".to_string(),
+                Some("foo or not bar".to_string())
+            )
+        );
+        assert!(
+            validate(&serde_json::from_value(json!({"plugin":"dept_tagger"})).unwrap()).is_ok()
+        );
+        assert!(validate(&serde_json::from_value(json!({"plugin":"../bad"})).unwrap()).is_err());
     }
 }

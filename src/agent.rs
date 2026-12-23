@@ -12,6 +12,7 @@ DISCOVER (no catalog needed)
   sift capabilities   Check worker/OCR/visual models, attributes, limits
   sift schema         Machine-readable cli.json + errors.json contracts
   sift examples       Copy-paste JSON and batch workflows
+  sift plugins [--stale]   List core, optional probationary & external plugins (+ stale counts with --home)
   sift doctor         Probe Python worker, Tesseract OCR, ONNX models
 
 UNDERSTAND A CATALOG
@@ -29,9 +30,12 @@ INDEX (explicit folder or --file; safe to resume; partial scans never prune)
   sift --home <SHARE_DIR> --storage staged --work-dir <LOCAL_0700> index --source <ALIAS> --root <DIR> --allow-home-in-root --min-size 1M --sort size-desc --max-files 5 --attributes none
   SHA-only: --attributes none (exclusive; hashes arbitrary regular files as media="other"; skips Python worker completely; never downgrades enriched SHAs)
   --all-files hashes arbitrary regular files alongside extracted media/docs; media-only scans never prune "other" rows
-  Implemented (type-aware): metadata (all non-other), native_text (docs/email/archive), ocr (photo/video/pdf), visual_embed (photo/video)
-  Optional <type>:<attr> scopes: photo, video, document, email, archive, pdf, docx, txt, md, csv, json, html, xml, xlsx, eml, mbox, zip, tar
-  Planned/unsupported (exit 3): objects, summary_plain, summary_deep, transcript
+  Core plugins: metadata (all non-other), native_text (docs/email/archive), ocr (photo/video/pdf), visual_embed (photo/video)
+  Use --plugins (alias for --attributes) and optional --plugin-dir <DIR> (non-symlink, non-group/world-writable executables)
+  Optional <type>:<plugin> scopes: photo, video, document, email, archive, pdf, docx, txt, md, csv, json, html, xml, xlsx, eml, mbox, zip, tar
+  Versioning: every indexed record stores plugin_id + plugin_version; upgrades re-run only affected files and preserve sibling vectors/OCR
+  Optional probationary (disabled by default, zero bundled downloads): audio_transcript
+  Unproven / not added unless real use proves search value (exit 3): objects, summary_plain, summary_deep
   Logs live in one runtime_logs table inside catalog.sqlite3 (no file contents/EXIF/GPS/OCR/vectors; --live reads local staged work_dir during writes)
   Exclusions: dotfiles/dotdirs, .photoslibrary, staged --home, symlinks, FIFOs/sockets/devices. Unreadable subtrees emit exit 4 + enumeration_complete:false and never prune unobserved entries.
 
@@ -57,7 +61,7 @@ ERRORS & EXIT CODES
   Stderr JSON includes: ok, code, error, recoverable, suggested_command.
 "#;
 
-pub fn capabilities() -> Value {
+pub fn capabilities(registry: &plugin::PluginRegistry) -> Value {
     let mut worker_ok = false;
     let mut ocr_ok = false;
     let mut visual_ok = false;
@@ -99,12 +103,16 @@ pub fn capabilities() -> Value {
             "resilient_enumeration": true,
             "scoped_attributes": true,
             "in_db_runtime_logs": true,
-            "sha_observations": true
+            "sha_observations": true,
+            "versioned_plugins": true,
+            "external_plugins": true
         },
         "arbitrary_regular_files_media": "other",
+        "plugins": registry.list(),
         "attributes": {
             "none_mode": "none",
             "implemented": ingest::IMPLEMENTED_ATTRS,
+            "optional_probationary": ingest::OPTIONAL_PROBATIONARY_ATTRS,
             "unsupported": ingest::UNSUPPORTED_ATTRS,
             "scopes": ingest::ATTR_SCOPES,
             "applicability": {
@@ -135,7 +143,7 @@ pub fn capabilities() -> Value {
         },
         "kinds": ["receipt", "legal", "invoice", "email", "spreadsheet", "structured", "webpage", "archive", "unknown"],
         "commands": [
-            "guide", "capabilities", "schema", "examples", "doctor",
+            "guide", "capabilities", "schema", "examples", "doctor", "plugins",
             "index", "status", "stats", "logs", "duplicates",
             "search", "inspect", "asset", "why", "nearby", "similar",
             "contact-sheet", "batch", "serve"
@@ -276,6 +284,7 @@ pub fn stats(c: &Connection) -> Result<Value> {
     }
 
     let mut by_attribute = BTreeMap::<String, i64>::new();
+    let mut by_plugin_version = BTreeMap::<String, i64>::new();
     if query::has_table(c, "asset_attributes") {
         let mut st = c.prepare(
             "SELECT attribute, count(*) FROM asset_attributes WHERE status='populated' GROUP BY attribute ORDER BY attribute",
@@ -284,6 +293,19 @@ pub fn stats(c: &Connection) -> Result<Value> {
         for row in rows {
             let (a, n) = row?;
             by_attribute.insert(a, n);
+        }
+        if c.prepare("SELECT plugin_version FROM asset_attributes LIMIT 0")
+            .is_ok()
+        {
+            let mut vst = c.prepare(
+                "SELECT CASE WHEN plugin_version!='' THEN plugin_version ELSE extractor END, count(*)
+                 FROM asset_attributes WHERE status='populated' GROUP BY 1 ORDER BY 1",
+            )?;
+            let vrows = vst.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            for row in vrows {
+                let (v, n) = row?;
+                by_plugin_version.insert(v, n);
+            }
         }
     }
 
@@ -325,6 +347,7 @@ pub fn stats(c: &Connection) -> Result<Value> {
         "assets": total_assets,
         "by_media": by_media,
         "by_attribute": by_attribute,
+        "by_plugin_version": by_plugin_version,
         "observations": {
             "current": obs_current,
             "historical": obs_historical
@@ -346,75 +369,78 @@ pub fn stats(c: &Connection) -> Result<Value> {
 }
 
 pub fn error_json(msg: &str) -> (Value, i32) {
-    let (code, exit_code, recoverable, suggested): (&str, i32, bool, Option<&str>) =
-        if msg.contains("is not implemented in this local preview") {
-            ("ATTRIBUTE_UNSUPPORTED", 3, true, Some("sift capabilities"))
-        } else if msg.contains("visual index or model missing")
-            || msg.contains("model_missing_or_invalid")
-        {
-            (
-                "MODEL_MISSING",
-                3,
-                true,
-                Some("SIFT_MODELS=/path/to/models sift index --root <DIR> --embed"),
-            )
-        } else if msg.contains("Python worker")
-            || msg.contains("extraction worker exited")
-            || msg.contains("missing_tesseract")
-            || msg.contains("missing_english")
-        {
-            ("WORKER_UNAVAILABLE", 3, true, Some("sift doctor"))
-        } else if msg.contains("no_vector") {
-            (
-                "NO_VECTOR",
-                3,
-                true,
-                Some("sift index --root <DIR> --embed"),
-            )
-        } else if msg.contains("no timestamp") {
-            ("NO_TIMESTAMP", 3, false, None)
-        } else if msg.starts_with("capability_unavailable") {
-            ("CAPABILITY_UNAVAILABLE", 3, true, Some("sift capabilities"))
-        } else if msg.starts_with("invalid") {
-            ("INVALID_ARGS", 2, true, Some("sift schema"))
-        } else if msg.starts_with("catalog_locked") {
-            (
-                "CATALOG_LOCKED",
-                1,
-                true,
-                Some("Confirm no other writer is active before removing stale sift.lock"),
-            )
-        } else if msg.starts_with("catalog_corrupt") {
-            ("CATALOG_CORRUPT", 1, false, Some("sift doctor"))
-        } else if msg.contains("overlapping source, state or checkout")
-            || msg.contains("refusing Photos library")
-            || msg.contains("avoid '..' in state paths")
-        {
-            ("BOUNDARY_VIOLATION", 1, true, Some("sift guide"))
-        } else if msg.contains("catalog unavailable") {
-            (
-                "CATALOG_MISSING",
-                1,
-                true,
-                Some("sift index --home <STATE_DIR> --root <SOURCE_DIR>"),
-            )
-        } else if msg == "stale_cursor" {
-            (
-                "STALE_CURSOR",
-                1,
-                true,
-                Some("sift search <same filters without --cursor>"),
-            )
-        } else if msg == "not_found" {
-            (
-                "NOT_FOUND",
-                1,
-                true,
-                Some("sift search --limit 5 --fields id,media,path"),
-            )
-        } else {
-            ("INTERNAL_ERROR", 1, false, Some("sift doctor"))
-        };
+    let (code, exit_code, recoverable, suggested): (&str, i32, bool, Option<&str>) = if msg
+        .contains("is unproven and intentionally not added")
+        || msg.contains("is not implemented in this local preview")
+        || msg.contains("plugin 'audio_transcript' is optional and probationary")
+    {
+        ("ATTRIBUTE_UNSUPPORTED", 3, true, Some("sift plugins"))
+    } else if msg.contains("visual index or model missing")
+        || msg.contains("model_missing_or_invalid")
+    {
+        (
+            "MODEL_MISSING",
+            3,
+            true,
+            Some("SIFT_MODELS=/path/to/models sift index --root <DIR> --embed"),
+        )
+    } else if msg.contains("Python worker")
+        || msg.contains("extraction worker exited")
+        || msg.contains("missing_tesseract")
+        || msg.contains("missing_english")
+    {
+        ("WORKER_UNAVAILABLE", 3, true, Some("sift doctor"))
+    } else if msg.contains("no_vector") {
+        (
+            "NO_VECTOR",
+            3,
+            true,
+            Some("sift index --root <DIR> --embed"),
+        )
+    } else if msg.contains("no timestamp") {
+        ("NO_TIMESTAMP", 3, false, None)
+    } else if msg.starts_with("capability_unavailable") {
+        ("CAPABILITY_UNAVAILABLE", 3, true, Some("sift capabilities"))
+    } else if msg.starts_with("invalid") {
+        ("INVALID_ARGS", 2, true, Some("sift schema"))
+    } else if msg.starts_with("catalog_locked") {
+        (
+            "CATALOG_LOCKED",
+            1,
+            true,
+            Some("Confirm no other writer is active before removing stale sift.lock"),
+        )
+    } else if msg.starts_with("catalog_corrupt") {
+        ("CATALOG_CORRUPT", 1, false, Some("sift doctor"))
+    } else if msg.contains("overlapping source, state or checkout")
+        || msg.contains("refusing Photos library")
+        || msg.contains("avoid '..' in state paths")
+    {
+        ("BOUNDARY_VIOLATION", 1, true, Some("sift guide"))
+    } else if msg.contains("catalog unavailable") {
+        (
+            "CATALOG_MISSING",
+            1,
+            true,
+            Some("sift index --home <STATE_DIR> --root <SOURCE_DIR>"),
+        )
+    } else if msg == "stale_cursor" {
+        (
+            "STALE_CURSOR",
+            1,
+            true,
+            Some("sift search <same filters without --cursor>"),
+        )
+    } else if msg == "not_found" {
+        (
+            "NOT_FOUND",
+            1,
+            true,
+            Some("sift search --limit 5 --fields id,media,path"),
+        )
+    } else {
+        ("INTERNAL_ERROR", 1, false, Some("sift doctor"))
+    };
     (
         json!({
             "ok": false,

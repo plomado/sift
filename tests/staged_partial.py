@@ -214,7 +214,7 @@ def main():
         assert manifest["sqlite_journal"] == "DELETE" and manifest["single_writer_only"] is True
         with sqlite3.connect((staged_home / "catalog.sqlite3").as_uri() + "?mode=ro&immutable=1", uri=True) as con:
             assert con.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
-            assert con.execute("PRAGMA user_version").fetchone()[0] == 3
+            assert con.execute("PRAGMA user_version").fetchone()[0] == 4
             assert con.execute("SELECT last_complete FROM sources WHERE alias='share'").fetchone()[0] is None
             assert con.execute("SELECT count(*) FROM files WHERE present=1").fetchone()[0] == 5
 
@@ -505,7 +505,7 @@ def main():
         assert r_ex.returncode == 0, r_ex.stderr
         exif_sha = hashlib.sha256(exif_jpg.read_bytes()).hexdigest()
         conn_sha = sqlite3.connect(sha_home / "catalog.sqlite3")
-        assert conn_sha.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn_sha.execute("PRAGMA user_version").fetchone()[0] == 4
         row_ex = conn_sha.execute("SELECT policy, captured, lat, lon FROM assets WHERE hash=?", (exif_sha,)).fetchone()
         assert row_ex == ("sha-only", None, None, None), row_ex
         assert conn_sha.execute("SELECT count(*) FROM segments").fetchone()[0] == 0

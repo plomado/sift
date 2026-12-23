@@ -1,0 +1,329 @@
+"""End-to-end tests for Sift's versioned plugin system (schema v4, selective upgrades, security, search UX)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+from tools.bench.pdf_writer import write_text_pdf
+
+
+def _run(args: list[str], env: dict[str, str] | None = None) -> tuple[int, str, str]:
+    p = subprocess.run(args, env=env, capture_output=True, text=True, check=False)
+    return p.returncode, p.stdout, p.stderr
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _font(sz: int):
+    for cand in ("/System/Library/Fonts/Supplemental/Arial.ttf", "/System/Library/Fonts/Helvetica.ttc"):
+        if Path(cand).is_file():
+            return ImageFont.truetype(cand, sz)
+    return ImageFont.load_default()
+
+
+def main() -> None:
+    if len(sys.argv) < 2:
+        raise SystemExit("Usage: tests/plugins.py <sift_binary>")
+    sift_bin = str(Path(sys.argv[1]).resolve())
+    models_dir = os.environ.get("SIFT_MODELS")
+    base_env = dict(os.environ)
+    base_env["SIFT_PYTHON"] = sys.executable
+
+    # 1. Registry discovery without --home
+    rc, out, err = _run([sift_bin, "plugins"], env=base_env)
+    assert rc == 0, f"plugins failed: {rc} {err}"
+    pl = json.loads(out)
+    by_id = {p["id"]: p for p in pl["plugins"]}
+    for core_id in ("metadata", "native_text", "ocr", "visual_embed"):
+        assert core_id in by_id and by_id[core_id]["status"] == "core"
+    assert by_id["audio_transcript"]["status"] == "optional_probationary"
+    assert by_id["audio_transcript"]["enabled_by_default"] is False
+    assert by_id["audio_transcript"]["provider_available"] is False
+    for refused in ("objects", "summary_plain", "summary_deep"):
+        assert refused not in by_id and refused in pl["refused_unproven"]
+
+    # --stale without --home rejected cleanly
+    rc, _, err = _run([sift_bin, "plugins", "--stale"], env=base_env)
+    assert rc == 2, f"expected exit 2 for --stale without --home, got {rc} {err}"
+
+    with tempfile.TemporaryDirectory(prefix="sift-plugins-test-") as td:
+        root = Path(td)
+        src = root / "src"
+        home = root / "home"
+        pdir = root / "plugins"
+        for d in (src, home, pdir):
+            d.mkdir(mode=0o700)
+
+        # Build mixed synthetic folder (jpg, pdf, txt, csv, eml, zip, mp4 if av available)
+        img_p = src / "photo.jpg"
+        im = Image.new("RGB", (600, 320), (255, 255, 255))
+        dr = ImageDraw.Draw(im)
+        dr.text((30, 80), "MERIDIAN INVOICE", fill=(10, 10, 10), font=_font(36))
+        dr.text((30, 160), "TOTAL USD 125.00", fill=(10, 10, 10), font=_font(36))
+        im.save(img_p)
+
+        pdf_p = src / "handbook.pdf"
+        write_text_pdf(
+            pdf_p,
+            [
+                ["Overview page one", "General alpha beta intro."],
+                ["Second page details", "Vendor Meridian approval deadline December 19."],
+                ["Scattered page three", "alpha filler words middle section beta"],
+            ],
+        )
+        (src / "exact_note.txt").write_text("This note has alpha beta together right here.\n", encoding="utf-8")
+        (src / "ledger.csv").write_text("item,cost\nwidget,12.50\n", encoding="utf-8")
+        (src / "thread.eml").write_text(
+            "From: a@example.invalid\nTo: b@example.invalid\nSubject: Notice\n"
+            "Date: Tue, 22 Dec 2026 10:00:00 +0000\n\nBody text check.\n",
+            encoding="utf-8",
+        )
+        with zipfile.ZipFile(src / "bundle.zip", "w") as zf:
+            zf.writestr("dir/nested_item.txt", b"data")
+
+        orig_hashes = {p.name: _sha256(p) for p in src.iterdir() if p.is_file()}
+
+        # 2. Refused unproven & optional probationary without provider
+        for bad_attr in ("objects", "summary_plain", "summary_deep", "audio_transcript", "transcript"):
+            rc, _, err = _run(
+                [sift_bin, "--home", str(home), "index", "--source", "t", "--root", str(src), "--plugins", bad_attr],
+                env=base_env,
+            )
+            assert rc == 3, f"expected exit 3 for {bad_attr}, got {rc} {err}"
+
+        # 3. Built-in 4 core plugins index (include visual_embed if SIFT_MODELS set)
+        idx_flags = ["--ocr"]
+        if models_dir:
+            idx_flags.append("--embed")
+            base_env["SIFT_MODELS"] = models_dir
+        rc, out, err = _run(
+            [sift_bin, "--home", str(home), "index", "--source", "t", "--root", str(src), *idx_flags],
+            env=base_env,
+        )
+        assert rc == 0, f"index failed: {rc} {out} {err}"
+        rep1 = json.loads(out)
+        assert rep1["plugin_upgrades"] == 0
+        assert rep1["plugins_run"]["metadata"] == 6
+        assert rep1["plugins_run"]["native_text"] == 5
+        assert rep1["plugins_run"]["ocr"] == 2
+        if models_dir:
+            assert rep1["plugins_run"]["visual_embed"] == 1
+
+        db = home / "catalog.sqlite3"
+        con = sqlite3.connect(db)
+        assert con.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert con.execute("SELECT count(*) FROM plugin_records").fetchone()[0] >= 6
+        photo_sha = con.execute("SELECT hash FROM files WHERE path='photo.jpg'").fetchone()[0]
+        orig_vec = con.execute("SELECT vector, vector_plugin_version FROM segments WHERE hash=?", (photo_sha,)).fetchone()
+        if models_dir:
+            assert orig_vec[0] is not None and orig_vec[1] == "visual_embed/1.0.0"
+
+        # 4. Selective built-in OCR upgrade (1.0.0 -> 1.1.0) WITHOUT SIFT_MODELS (proving zero CLIP recomputation!)
+        con.execute("UPDATE asset_attributes SET plugin_version='ocr/1.0.0' WHERE attribute='ocr' AND status='populated'")
+        con.execute("UPDATE segments SET plugin_version='ocr/1.0.0' WHERE plugin_id='ocr'")
+        con.commit()
+        con.close()
+
+        rc, out, err = _run([sift_bin, "--home", str(home), "plugins", "--stale"], env=base_env)
+        assert rc == 0, err
+        stale = json.loads(out)
+        assert [p["id"] for p in stale["plugins"]] == ["ocr"], stale
+        assert stale["plugins"][0]["stale_assets"] == 2, stale
+
+        no_models_env = {k: v for k, v in base_env.items() if k != "SIFT_MODELS"}
+        rc, out, err = _run(
+            [sift_bin, "--home", str(home), "index", "--source", "t", "--root", str(src), *idx_flags],
+            env=no_models_env,
+        )
+        assert rc == 0, f"selective OCR upgrade failed (should NOT need SIFT_MODELS): {rc} {out} {err}"
+        rep2 = json.loads(out)
+        assert rep2["plugin_upgrades"] == 2, rep2
+        assert rep2["plugins_run"] == {"ocr": 2}, rep2
+        assert rep2["counts"]["unchanged"] == 4, rep2
+
+        con = sqlite3.connect(db)
+        new_vec = con.execute("SELECT vector, vector_plugin_version FROM segments WHERE hash=?", (photo_sha,)).fetchone()
+        if models_dir:
+            assert new_vec == orig_vec, "existing CLIP vector must be preserved byte-for-byte across OCR upgrade!"
+        ocr_vers = {r[0] for r in con.execute("SELECT plugin_version FROM asset_attributes WHERE attribute='ocr' AND status='populated'")}
+        assert ocr_vers == {"ocr/1.1.0"}, ocr_vers
+        con.close()
+
+        # 5. External process plugin lifecycle: v1.0.0 -> search --plugin -> v2.0.0 selective upgrade
+        ext_py = pdir / "ext_tagger.py"
+        ext_py.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "VER = '1.0.0'\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == '--manifest':\n"
+            "    print(json.dumps({'id':'ext_tagger','version':VER,'media':['document','email'],'description':'Test tagger'}))\n"
+            "    raise SystemExit(0)\n"
+            "req = json.loads(sys.stdin.readline())\n"
+            "print(json.dumps({'ok':{'plugin_id':'ext_tagger','plugin_version':VER,'records':[{"
+            "'locator':{'type':'plugin','plugin':'ext_tagger'},"
+            "'text':'exttok_' + VER,"
+            "'kinds':['ext_tag'],"
+            "'metadata':{'ver':VER,'media':req['media']}"
+            "}]}}))\n",
+            encoding="utf-8",
+        )
+        os.chmod(ext_py, 0o700)
+
+        rc, out, err = _run(
+            [sift_bin, "--home", str(home), "--plugin-dir", str(pdir), "index", "--source", "t", "--root", str(src), *idx_flags],
+            env=no_models_env,
+        )
+        assert rc == 0, f"ext v1 failed: {rc} {out} {err}"
+        rep3 = json.loads(out)
+        assert rep3["plugins_run"] == {"ext_tagger": 4}, rep3  # 3 docs + 1 email; photo + archive skipped!
+
+        rc, out, err = _run(
+            [sift_bin, "--home", str(home), "search", "--plugin", "ext_tagger", "--fields", "id,plugin,plugin_version,path", "--limit", "20"],
+            env=no_models_env,
+        )
+        assert rc == 0, err
+        sr3 = json.loads(out)
+        assert sr3["total"] == 4 and all(r[1] == "ext_tagger" and r[2] == "ext_tagger/1.0.0" for r in sr3["results"])
+
+        # Bump external plugin to 2.0.0 -> only ext_tagger stale -> only ext_tagger runs
+        ext_py.write_text(ext_py.read_text(encoding="utf-8").replace("VER = '1.0.0'", "VER = '2.0.0'"), encoding="utf-8")
+        rc, out, err = _run(
+            [sift_bin, "--home", str(home), "--plugin-dir", str(pdir), "plugins", "--stale"],
+            env=no_models_env,
+        )
+        assert rc == 0, err
+        st2 = json.loads(out)
+        assert [p["id"] for p in st2["plugins"]] == ["ext_tagger"] and st2["plugins"][0]["stale_assets"] == 4
+
+        rc, out, err = _run(
+            [sift_bin, "--home", str(home), "--plugin-dir", str(pdir), "index", "--source", "t", "--root", str(src), *idx_flags],
+            env=no_models_env,
+        )
+        assert rc == 0, f"ext v2 failed: {rc} {out} {err}"
+        rep4 = json.loads(out)
+        assert rep4["plugin_upgrades"] == 4 and rep4["plugins_run"] == {"ext_tagger": 4} and rep4["counts"]["unchanged"] == 2
+
+        rc, out, err = _run(
+            [sift_bin, "--home", str(home), "search", "--text", "exttok_2.0.0", "--plugin", "ext_tagger", "--fields", "id,plugin_version"],
+            env=no_models_env,
+        )
+        assert rc == 0 and json.loads(out)["total"] == 4
+
+        # 6. Human search UX checks: non-adjacent AND finds PDF page 2; exact phrase ranks above scattered; quoted enforces adjacency
+        rc, out, err = _run(
+            [sift_bin, "--home", str(home), "search", "--text", "meridian december 19", "--fields", "id,media,page,path"],
+            env=no_models_env,
+        )
+        sr_h = json.loads(out)
+        assert sr_h["total"] == 1 and sr_h["results"][0][2] == 2 and sr_h["results"][0][3] == "handbook.pdf", sr_h
+
+        rc, out, err = _run(
+            [sift_bin, "--home", str(home), "search", "--text", "alpha beta", "--fields", "id,page,path"],
+            env=no_models_env,
+        )
+        sr_rank = json.loads(out)
+        assert sr_rank["total"] == 3, sr_rank
+        # Both exact-phrase hits (handbook.pdf page 1 and exact_note.txt) rank above scattered handbook.pdf page 3.
+        assert (sr_rank["results"][2][1], sr_rank["results"][2][2]) == (3, "handbook.pdf"), sr_rank
+        assert {sr_rank["results"][0][2], sr_rank["results"][1][2]} == {"handbook.pdf", "exact_note.txt"}, sr_rank
+
+        rc, out, err = _run(
+            [sift_bin, "--home", str(home), "search", "--text", '"alpha beta"', "--fields", "id,path"],
+            env=no_models_env,
+        )
+        sr_q = json.loads(out)
+        assert sr_q["total"] == 2 and {r[1] for r in sr_q["results"]} == {"exact_note.txt", "handbook.pdf"}, sr_q
+
+        # Verify asset() exposes plugin_records
+        rc, out, err = _run([sift_bin, "--home", str(home), "asset", photo_sha[:12]], env=no_models_env)
+        assert rc == 0, err
+        asset_j = json.loads(out)
+        assert len(asset_j["plugin_records"]) >= 1
+        assert asset_j["attributes"]["details"]["ocr"]["plugin_version"] == "ocr/1.1.0"
+
+        # 7. Security refusals: world-writable, symlink, overlapping source root
+        bad_dir = root / "bad_plugins"
+        bad_dir.mkdir(mode=0o700)
+        bw = bad_dir / "w.py"
+        bw.write_text("#!/usr/bin/env python3\nprint('{}')\n", encoding="utf-8")
+        os.chmod(bw, 0o777)
+        rc, _, _ = _run([sift_bin, "--plugin-dir", str(bad_dir), "plugins"], env=no_models_env)
+        assert rc != 0
+        bw.unlink()
+
+        sym = bad_dir / "sym.py"
+        sym.symlink_to(ext_py)
+        rc, _, _ = _run([sift_bin, "--plugin-dir", str(bad_dir), "plugins"], env=no_models_env)
+        assert rc != 0
+
+        ov = src / "ov_plugins"
+        ov.mkdir(mode=0o700)
+        rc, _, _ = _run(
+            [sift_bin, "--home", str(home), "--plugin-dir", str(ov), "index", "--source", "t", "--root", str(src)],
+            env=no_models_env,
+        )
+        assert rc != 0
+        ov.rmdir()
+
+        # 8. Real SQLite schema v3 -> v4 migration via CLI
+        v3_home = root / "v3_home"
+        v3_home.mkdir(mode=0o700)
+        v3_db = v3_home / "catalog.sqlite3"
+        v3c = sqlite3.connect(v3_db)
+        src_st = src.resolve().stat()
+        v3_dev = f"{src_st.st_dev}:{src_st.st_ino}"
+        v3_root = str(src.resolve())
+        v3c.executescript(
+            "CREATE TABLE sources(alias TEXT PRIMARY KEY,root TEXT UNIQUE NOT NULL,device TEXT NOT NULL,running INTEGER NOT NULL,last_complete TEXT,report TEXT);"
+            "CREATE TABLE assets(hash TEXT PRIMARY KEY,media TEXT,policy TEXT,captured TEXT,lat REAL,lon REAL);"
+            "CREATE TABLE files(alias TEXT REFERENCES sources,path TEXT,stamp TEXT,hash TEXT,error TEXT,generation INTEGER,present INTEGER,PRIMARY KEY(alias,path));"
+            "CREATE TABLE observations(hash TEXT NOT NULL,alias TEXT NOT NULL REFERENCES sources,path TEXT NOT NULL,status TEXT NOT NULL,first_seen TEXT NOT NULL,last_seen TEXT NOT NULL,last_generation INTEGER NOT NULL,PRIMARY KEY(hash,alias,path));"
+            "CREATE TABLE asset_attributes(hash TEXT NOT NULL REFERENCES assets,attribute TEXT NOT NULL,status TEXT NOT NULL,extractor TEXT NOT NULL,updated_at TEXT NOT NULL,detail TEXT,PRIMARY KEY(hash,attribute));"
+            "CREATE TABLE segments(id INTEGER PRIMARY KEY,hash TEXT REFERENCES assets,hit TEXT UNIQUE,locator TEXT,kinds TEXT,method TEXT,evidence TEXT,vector BLOB);"
+            "CREATE VIRTUAL TABLE words USING fts5(body);"
+            "CREATE TABLE revision(n INTEGER); INSERT INTO revision VALUES (1);"
+            "CREATE TABLE runtime_logs(id INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT NOT NULL,at TEXT NOT NULL,level TEXT NOT NULL,stage TEXT NOT NULL,source TEXT,path TEXT,asset_id TEXT,message TEXT NOT NULL,detail TEXT);"
+            "INSERT INTO sources VALUES('t','" + v3_root + "','" + v3_dev + "',0,NULL,'{}');"
+            "INSERT INTO assets VALUES('" + photo_sha + "','photo','extract-3:true:false:5000',NULL,NULL,NULL);"
+            "INSERT INTO asset_attributes VALUES('" + photo_sha + "','ocr','populated','tesseract-eng-1','2026-01-01T00:00:00Z',NULL);"
+            "INSERT INTO segments(hash,hit,locator,kinds,method,evidence,vector) VALUES('" + photo_sha + "','h1','{\"type\":\"image\"}','[\"receipt\"]','ocr','[]',NULL);"
+            "INSERT INTO words(rowid,body) VALUES(1,'legacy v3 text');"
+            "PRAGMA user_version=3;"
+        )
+        v3c.commit()
+        v3c.close()
+
+        rc, out, err = _run(
+            [sift_bin, "--home", str(v3_home), "index", "--source", "t", "--root", str(src), "--attributes", "none"],
+            env=no_models_env,
+        )
+        assert rc == 0, f"v3->v4 migration failed: {rc} {out} {err}"
+        v3c = sqlite3.connect(v3_db)
+        assert v3c.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert v3c.execute("SELECT plugin_version FROM asset_attributes WHERE hash=? AND attribute='ocr'", (photo_sha,)).fetchone()[0] == "ocr/1.0.0"
+        assert v3c.execute("SELECT count(*) FROM plugin_records WHERE hash=? AND plugin_id='ocr' AND plugin_version='ocr/1.0.0'", (photo_sha,)).fetchone()[0] == 1
+        v3c.close()
+
+        # 9. Originals untouched
+        for name, old_sha in orig_hashes.items():
+            assert _sha256(src / name) == old_sha, f"original modified: {name}"
+
+    print(f"Passed tests/plugins.py (models={bool(models_dir)})")
+
+
+if __name__ == "__main__":
+    main()

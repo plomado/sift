@@ -6,7 +6,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::time::{Duration, Instant};
 
 pub const IMPLEMENTED_ATTRS: &[&str] = &["metadata", "native_text", "ocr", "visual_embed"];
-pub const UNSUPPORTED_ATTRS: &[&str] = &["objects", "summary_plain", "summary_deep", "transcript"];
+pub const UNSUPPORTED_ATTRS: &[&str] = &["objects", "summary_plain", "summary_deep"];
+pub const OPTIONAL_PROBATIONARY_ATTRS: &[&str] = &["audio_transcript"];
 pub const ATTR_SCOPES: &[&str] = &[
     "photo", "video", "document", "email", "archive", "pdf", "docx", "txt", "md", "csv", "json",
     "html", "xml", "xlsx", "eml", "mbox", "zip", "tar",
@@ -727,7 +728,17 @@ pub struct AttributePlan {
 }
 
 impl AttributePlan {
+    #[allow(dead_code)]
     pub fn resolve_for(&self, media: &str, subtype: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+        self.resolve_for_with_registry(media, subtype, &plugin::PluginRegistry::with_builtins())
+    }
+
+    pub fn resolve_for_with_registry(
+        &self,
+        media: &str,
+        subtype: &str,
+        registry: &plugin::PluginRegistry,
+    ) -> (BTreeSet<String>, BTreeSet<String>) {
         if self.sha_only {
             return (BTreeSet::new(), BTreeSet::new());
         }
@@ -743,13 +754,21 @@ impl AttributePlan {
         let mut applicable = BTreeSet::new();
         let mut not_applicable = BTreeSet::new();
         for attr in selected {
-            if is_applicable(&attr, media, subtype) {
+            let ok = if let Some(spec) = registry.get(&attr) {
+                spec.provider_available && spec.applies_to(media, subtype)
+            } else {
+                is_applicable(&attr, media, subtype)
+            };
+            if ok {
                 applicable.insert(attr);
             } else {
                 not_applicable.insert(attr);
             }
         }
-        if !applicable.is_empty() {
+        if applicable
+            .iter()
+            .any(|a| plugin::PluginRegistry::is_core_builtin(a))
+        {
             applicable.insert("metadata".to_string());
         }
         (applicable, not_applicable)
@@ -808,6 +827,9 @@ pub struct Index {
     /// Selectable attributes CSV (none for SHA+location only; or metadata,native_text,ocr,visual_embed; optional <type>:<attr>)
     #[arg(long)]
     attributes: Option<String>,
+    /// Versioned plugins CSV (alias for --attributes; supports built-in core plugins and external plugins from --plugin-dir)
+    #[arg(long)]
+    plugins: Option<String>,
     /// Minimum file size (bytes or K/M/G/KiB/MiB/GiB/KB/MB/GB; sets partial non-pruning scan)
     #[arg(long)]
     min_size: Option<String>,
@@ -936,11 +958,24 @@ pub fn parse_min_size(raw: &str) -> Result<u64> {
     Ok(bytes)
 }
 
+#[allow(dead_code)]
 pub fn parse_attribute_plan(opts: &Index) -> Result<AttributePlan> {
+    parse_attribute_plan_with_registry(opts, &plugin::PluginRegistry::with_builtins())
+}
+
+pub fn parse_attribute_plan_with_registry(
+    opts: &Index,
+    registry: &plugin::PluginRegistry,
+) -> Result<AttributePlan> {
+    ensure!(
+        opts.attributes.is_none() || opts.plugins.is_none(),
+        "invalid: specify either --plugins or --attributes, not both"
+    );
     let mut global = BTreeSet::new();
     let mut scoped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut saw_none = false;
-    if let Some(spec) = &opts.attributes {
+    let raw_spec = opts.plugins.as_deref().or(opts.attributes.as_deref());
+    if let Some(spec) = raw_spec {
         let tokens: Vec<&str> = spec.split(',').collect();
         for raw in &tokens {
             let entry = raw.trim().to_ascii_lowercase();
@@ -967,20 +1002,30 @@ pub fn parse_attribute_plan(opts: &Index) -> Result<AttributePlan> {
             }
             let normalized = match raw_attr {
                 "visual" | "embed" => "visual_embed",
+                "transcript" => plugin::PLUGIN_AUDIO_TRANSCRIPT_ID,
                 other => other,
             };
             if UNSUPPORTED_ATTRS.contains(&normalized) {
                 bail!(
-                    "capability_unavailable: attribute '{normalized}' is not implemented in this local preview (implemented: {}; planned/unsupported: {})",
-                    IMPLEMENTED_ATTRS.join(","),
-                    UNSUPPORTED_ATTRS.join(",")
+                    "capability_unavailable: plugin/attribute '{normalized}' is unproven and intentionally not added unless a real usage loop proves it helps find a file (core: {}; optional probationary: audio_transcript)",
+                    IMPLEMENTED_ATTRS.join(",")
                 );
             }
+            if normalized == plugin::PLUGIN_AUDIO_TRANSCRIPT_ID
+                && !registry.has_audio_transcript_provider()
+            {
+                bail!(
+                    "capability_unavailable: plugin 'audio_transcript' is optional and probationary (disabled by default; zero bundled downloads). Provide a local external provider via --plugin-dir to test it on real footage."
+                );
+            }
+            let known_external = registry.is_external(normalized);
             ensure!(
-                IMPLEMENTED_ATTRS.contains(&normalized),
-                "invalid attribute: '{raw_attr}' (implemented: {}; planned/unsupported: {})",
-                IMPLEMENTED_ATTRS.join(","),
-                UNSUPPORTED_ATTRS.join(",")
+                IMPLEMENTED_ATTRS.contains(&normalized)
+                    || known_external
+                    || (normalized == plugin::PLUGIN_AUDIO_TRANSCRIPT_ID
+                        && registry.has_audio_transcript_provider()),
+                "invalid plugin/attribute: '{raw_attr}' (core: {}; optional probationary: audio_transcript)",
+                IMPLEMENTED_ATTRS.join(",")
             );
             if let Some(scope) = scope_opt {
                 scoped
@@ -1005,6 +1050,11 @@ pub fn parse_attribute_plan(opts: &Index) -> Result<AttributePlan> {
     } else {
         global.insert("metadata".to_string());
         global.insert("native_text".to_string());
+        for p in registry.list() {
+            if p.kind == plugin::PluginKind::External && p.enabled_by_default {
+                global.insert(p.id.clone());
+            }
+        }
     }
     if opts.ocr {
         global.insert("ocr".to_string());
@@ -1055,22 +1105,83 @@ fn common_ancestor(paths: &[PathBuf]) -> Result<PathBuf> {
     Ok(out)
 }
 
-fn save(
+struct PreservedBuiltinSeg {
+    text: String,
+    kinds: String,
+    method: String,
+    evidence: String,
+    vector: Option<Vec<u8>>,
+    plugin_id: String,
+    plugin_version: String,
+    vector_plugin_version: Option<String>,
+}
+
+fn load_preserved_builtin_segments(
+    c: &Connection,
+    hash: &str,
+) -> Result<BTreeMap<String, PreservedBuiltinSeg>> {
+    let mut out = BTreeMap::new();
+    let mut st = c.prepare(
+        "SELECT s.locator, COALESCE(w.body,''), s.kinds, s.method, s.evidence, s.vector, s.plugin_id, s.plugin_version, s.vector_plugin_version
+         FROM segments s LEFT JOIN words w ON w.rowid=s.id
+         WHERE s.hash=?1 AND (s.plugin_id='' OR s.plugin_id IN ('metadata','native_text','ocr','visual_embed'))",
+    )?;
+    let mut rr = st.query([hash])?;
+    while let Some(r) = rr.next()? {
+        let loc: String = r.get(0)?;
+        out.insert(
+            loc,
+            PreservedBuiltinSeg {
+                text: r.get(1)?,
+                kinds: r.get(2)?,
+                method: r.get(3)?,
+                evidence: r.get(4)?,
+                vector: r.get(5)?,
+                plugin_id: r.get(6)?,
+                plugin_version: r.get(7)?,
+                vector_plugin_version: r.get(8)?,
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn builtin_legacy_extractor(attr: &str) -> &'static str {
+    match attr {
+        "metadata" => "metadata-1",
+        "native_text" => "extract-3",
+        "ocr" => "tesseract-eng-1",
+        "visual_embed" => "clip-vit-base-patch32-int8-6b7c523-pre1",
+        _ => "plugin-1",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_builtin_with_preservation(
     c: &Connection,
     hash: &str,
     media: &str,
     policy: &str,
     data: &Value,
-    attrs: &BTreeSet<String>,
+    attrs_written: &BTreeSet<String>,
+    ran_ocr: bool,
+    ran_embed: bool,
+    ran_native: bool,
+    preserved: &BTreeMap<String, PreservedBuiltinSeg>,
+    registry: &plugin::PluginRegistry,
 ) -> Result<()> {
     c.execute(
-        "DELETE FROM words WHERE rowid IN (SELECT id FROM segments WHERE hash=?)",
+        "DELETE FROM words WHERE rowid IN (SELECT id FROM segments WHERE hash=?1 AND (plugin_id='' OR plugin_id IN ('metadata','native_text','ocr','visual_embed')))",
         [hash],
     )?;
-    c.execute("DELETE FROM segments WHERE hash=?", [hash])?;
+    c.execute(
+        "DELETE FROM segments WHERE hash=?1 AND (plugin_id='' OR plugin_id IN ('metadata','native_text','ocr','visual_embed'))",
+        [hash],
+    )?;
     c.execute(
         "INSERT INTO assets VALUES(?,?,?,?,?,?) ON CONFLICT(hash) DO UPDATE SET
-        policy=excluded.policy,captured=excluded.captured,lat=excluded.lat,lon=excluded.lon,media=excluded.media",
+        policy=excluded.policy,captured=COALESCE(excluded.captured,assets.captured),
+        lat=COALESCE(excluded.lat,assets.lat),lon=COALESCE(excluded.lon,assets.lon),media=excluded.media",
         params![
             hash,
             media,
@@ -1080,84 +1191,272 @@ fn save(
             data["gps"][1].as_f64()
         ],
     )?;
+    let now = storage::now_iso();
     for part in data["parts"].as_array().context("worker output")? {
         let loc = part["locator"].to_string();
         let id = format!("{:x}", Sha256::digest(format!("{hash}/{loc}")));
-        let vector = part["vector"].as_array().map(|v| {
+        let prev_seg = preserved.get(&loc);
+        let new_method = part["method"].as_str().unwrap_or("metadata");
+        let keep_prev_text = match prev_seg {
+            Some(ps) if ps.method == "ocr" && !ran_ocr => true,
+            Some(ps) if ps.method == "native_text" && !ran_native => true,
+            _ => false,
+        };
+        let (final_text, final_kinds, final_method, final_evidence, seg_pid, seg_pver) =
+            if keep_prev_text {
+                let ps = prev_seg.unwrap();
+                let pid = if ps.plugin_id.is_empty() {
+                    ps.method.clone()
+                } else {
+                    ps.plugin_id.clone()
+                };
+                let pver = if ps.plugin_version.is_empty() {
+                    registry
+                        .active_version(&pid)
+                        .unwrap_or("unknown")
+                        .to_string()
+                } else {
+                    ps.plugin_version.clone()
+                };
+                (
+                    ps.text.as_str(),
+                    ps.kinds.clone(),
+                    ps.method.clone(),
+                    ps.evidence.clone(),
+                    pid,
+                    pver,
+                )
+            } else {
+                let pid = match new_method {
+                    "ocr" => "ocr",
+                    "native_text" => "native_text",
+                    _ => "metadata",
+                }
+                .to_string();
+                let pver = registry
+                    .active_version(&pid)
+                    .unwrap_or("unknown")
+                    .to_string();
+                (
+                    part["text"].as_str().unwrap_or(""),
+                    part["kinds"].to_string(),
+                    new_method.to_string(),
+                    part["evidence"].to_string(),
+                    pid,
+                    pver,
+                )
+            };
+        let new_vector = part["vector"].as_array().map(|v| {
             v.iter()
                 .flat_map(|x| (x.as_f64().unwrap() as f32).to_le_bytes())
                 .collect::<Vec<_>>()
         });
+        let (final_vector, vec_pver) = if let Some(nv) = new_vector {
+            (
+                Some(nv),
+                Some(
+                    registry
+                        .active_version("visual_embed")
+                        .unwrap_or(plugin::PLUGIN_VISUAL_EMBED_VER)
+                        .to_string(),
+                ),
+            )
+        } else if !ran_embed {
+            if let Some(ps) = prev_seg {
+                (
+                    ps.vector.clone(),
+                    ps.vector_plugin_version.clone().or_else(|| {
+                        ps.vector
+                            .as_ref()
+                            .map(|_| plugin::PLUGIN_VISUAL_EMBED_VER.to_string())
+                    }),
+                )
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
         c.execute(
-            "INSERT INTO segments(hash,hit,locator,kinds,method,evidence,vector) VALUES(?,?,?,?,?,?,?)",
+            "INSERT INTO segments(hash,hit,locator,kinds,method,evidence,vector,plugin_id,plugin_version,vector_plugin_version)
+             VALUES(?,?,?,?,?,?,?,?,?,?)",
             params![
                 hash,
                 id,
                 loc,
-                part["kinds"].to_string(),
-                part["method"].as_str(),
-                part["evidence"].to_string(),
-                vector
+                final_kinds,
+                final_method,
+                final_evidence,
+                final_vector,
+                seg_pid,
+                seg_pver,
+                vec_pver
             ],
         )?;
         c.execute(
             "INSERT INTO words(rowid,body) VALUES(?,?)",
-            params![c.last_insert_rowid(), part["text"].as_str()],
+            params![c.last_insert_rowid(), final_text],
+        )?;
+        let status_rec = if final_text.trim().is_empty() && final_vector.is_none() {
+            "empty"
+        } else {
+            "ok"
+        };
+        let meta_json = json!({
+            "method": final_method,
+            "has_vector": final_vector.is_some(),
+            "vector_plugin_version": vec_pver,
+            "media": media
+        })
+        .to_string();
+        c.execute(
+            "INSERT INTO plugin_records(hash,plugin_id,plugin_version,locator,status,metadata_json,text_body,kinds,evidence,produced_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+             ON CONFLICT(hash,plugin_id,locator) DO UPDATE SET
+             plugin_version=excluded.plugin_version,status=excluded.status,metadata_json=excluded.metadata_json,
+             text_body=excluded.text_body,kinds=excluded.kinds,evidence=excluded.evidence,produced_at=excluded.produced_at",
+            params![hash, seg_pid, seg_pver, loc, status_rec, meta_json, final_text, final_kinds, final_evidence, now],
         )?;
     }
-    let now = storage::now_iso();
-    for attr in attrs {
-        let (status, extractor): (&str, &str) = match attr.as_str() {
-            "metadata" => ("populated", "metadata-1"),
-            "native_text" => {
-                if matches!(media, "document" | "email" | "archive") {
-                    ("populated", "extract-3")
-                } else {
-                    ("not_applicable", "extract-3")
-                }
-            }
-            "ocr" => ("populated", "tesseract-eng-1"),
-            "visual_embed" => {
-                if media == "photo" || media == "video" {
-                    ("populated", "clip-vit-base-patch32-int8-6b7c523-pre1")
-                } else {
-                    ("not_applicable", "clip-vit-base-patch32-int8-6b7c523-pre1")
-                }
-            }
-            _ => continue,
+    for attr in attrs_written {
+        let pver = registry
+            .active_version(attr)
+            .unwrap_or("unknown")
+            .to_string();
+        let status = match attr.as_str() {
+            "native_text" if !matches!(media, "document" | "email" | "archive") => "not_applicable",
+            "visual_embed" if !matches!(media, "photo" | "video") => "not_applicable",
+            _ => "populated",
         };
+        let extractor = builtin_legacy_extractor(attr);
         c.execute(
-            "INSERT INTO asset_attributes(hash,attribute,status,extractor,updated_at,detail)
-             VALUES(?,?,?,?,?,NULL)
+            "INSERT INTO asset_attributes(hash,attribute,status,extractor,updated_at,detail,plugin_id,plugin_version)
+             VALUES(?,?,?,?,?,NULL,?,?)
              ON CONFLICT(hash,attribute) DO UPDATE SET
-             status=excluded.status,extractor=excluded.extractor,updated_at=excluded.updated_at,detail=excluded.detail",
-            params![hash, attr, status, extractor, now],
+             status=excluded.status,extractor=excluded.extractor,updated_at=excluded.updated_at,
+             detail=excluded.detail,plugin_id=excluded.plugin_id,plugin_version=excluded.plugin_version",
+            params![hash, attr, status, extractor, now, attr, pver],
         )?;
     }
     Ok(())
 }
 
-fn load_asset_attrs(c: &Connection, hash: &str) -> Result<BTreeSet<String>> {
-    let mut st = c.prepare(
-        "SELECT attribute FROM asset_attributes WHERE hash=?1 AND status IN ('populated','not_applicable')",
+fn save_external_plugin_output(
+    c: &Connection,
+    hash: &str,
+    media: &str,
+    out: &plugin::ExternalRunOutput,
+    now: &str,
+) -> Result<()> {
+    c.execute(
+        "DELETE FROM words WHERE rowid IN (SELECT id FROM segments WHERE hash=?1 AND plugin_id=?2)",
+        params![hash, out.plugin_id],
     )?;
-    let rows = st.query_map([hash], |r| r.get::<_, String>(0))?;
-    let mut out = BTreeSet::new();
-    for row in rows {
-        out.insert(row?);
+    c.execute(
+        "DELETE FROM segments WHERE hash=?1 AND plugin_id=?2",
+        params![hash, out.plugin_id],
+    )?;
+    c.execute(
+        "DELETE FROM plugin_records WHERE hash=?1 AND plugin_id=?2",
+        params![hash, out.plugin_id],
+    )?;
+    if out.records.is_empty() {
+        c.execute(
+            "INSERT INTO plugin_records(hash,plugin_id,plugin_version,locator,status,metadata_json,text_body,kinds,evidence,produced_at)
+             VALUES(?1,?2,?3,'{\"type\":\"plugin\"}','empty','{}','[]','[]','[]',?4)",
+            params![hash, out.plugin_id, out.plugin_version, now],
+        )?;
+    } else {
+        for rec in &out.records {
+            let loc = rec.locator.to_string();
+            let hit = format!(
+                "{:x}",
+                Sha256::digest(format!("{hash}/{}/{loc}", out.plugin_id))
+            );
+            let kinds_s = serde_json::to_string(&rec.kinds)?;
+            let mut ev = rec.evidence.clone();
+            ev.push(json!({
+                "method": "plugin",
+                "field": "plugin_metadata",
+                "plugin_id": out.plugin_id,
+                "version": out.plugin_version,
+                "value": rec.metadata
+            }));
+            let ev_s = serde_json::to_string(&ev)?;
+            let meta_s = serde_json::to_string(&rec.metadata)?;
+            let status_rec = if rec.text.trim().is_empty() && rec.metadata == json!({}) {
+                "empty"
+            } else {
+                "ok"
+            };
+            c.execute(
+                "INSERT INTO segments(hash,hit,locator,kinds,method,evidence,vector,plugin_id,plugin_version,vector_plugin_version)
+                 VALUES(?,?,?,?,?,?,NULL,?,?,NULL)",
+                params![hash, hit, loc, kinds_s, out.plugin_id, ev_s, out.plugin_id, out.plugin_version],
+            )?;
+            let mut fts_text = rec.text.clone();
+            if fts_text.trim().is_empty() && rec.metadata != json!({}) {
+                fts_text = format!("{media} {meta_s}");
+            }
+            c.execute(
+                "INSERT INTO words(rowid,body) VALUES(?,?)",
+                params![c.last_insert_rowid(), fts_text],
+            )?;
+            c.execute(
+                "INSERT INTO plugin_records(hash,plugin_id,plugin_version,locator,status,metadata_json,text_body,kinds,evidence,produced_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![hash, out.plugin_id, out.plugin_version, loc, status_rec, meta_s, rec.text, kinds_s, ev_s, now],
+            )?;
+        }
+    }
+    c.execute(
+        "INSERT INTO asset_attributes(hash,attribute,status,extractor,updated_at,detail,plugin_id,plugin_version)
+         VALUES(?1,?2,'populated',?3,?4,NULL,?2,?3)
+         ON CONFLICT(hash,attribute) DO UPDATE SET
+         status='populated',extractor=excluded.extractor,updated_at=excluded.updated_at,
+         detail=NULL,plugin_id=excluded.plugin_id,plugin_version=excluded.plugin_version",
+        params![hash, out.plugin_id, out.plugin_version, now],
+    )?;
+    Ok(())
+}
+
+fn load_asset_plugin_versions(
+    c: &Connection,
+    hash: &str,
+) -> Result<BTreeMap<String, (String, String)>> {
+    let mut out = BTreeMap::new();
+    let mut st = c.prepare(
+        "SELECT attribute, status, plugin_id, plugin_version, extractor FROM asset_attributes WHERE hash=?1",
+    )?;
+    let mut rr = st.query([hash])?;
+    while let Some(r) = rr.next()? {
+        let attr: String = r.get(0)?;
+        let status: String = r.get(1)?;
+        let pid: String = r.get(2)?;
+        let pver: String = r.get(3)?;
+        let ext: String = r.get(4)?;
+        let key = if pid.is_empty() { attr.clone() } else { pid };
+        let ver = if pver.is_empty() {
+            plugin::legacy_extractor_to_plugin(&ext, &key).1
+        } else {
+            pver
+        };
+        out.insert(key, (status, ver));
     }
     Ok(out)
 }
 
-fn load_asset_populated_attrs(c: &Connection, hash: &str) -> Result<BTreeSet<String>> {
-    let mut st =
-        c.prepare("SELECT attribute FROM asset_attributes WHERE hash=?1 AND status='populated'")?;
-    let rows = st.query_map([hash], |r| r.get::<_, String>(0))?;
-    let mut out = BTreeSet::new();
-    for row in rows {
-        out.insert(row?);
-    }
-    Ok(out)
+fn is_plugin_up_to_date(
+    versions: &BTreeMap<String, (String, String)>,
+    plugin_id: &str,
+    registry: &plugin::PluginRegistry,
+) -> bool {
+    let Some(expected) = registry.active_version(plugin_id) else {
+        return false;
+    };
+    versions
+        .get(plugin_id)
+        .is_some_and(|(st, ver)| st == "populated" && ver == expected)
 }
 
 fn record_na_attrs(
@@ -1166,19 +1465,16 @@ fn record_na_attrs(
     na_attrs: &BTreeSet<String>,
     subtype: &str,
     now: &str,
+    registry: &plugin::PluginRegistry,
 ) -> Result<()> {
     let detail = format!("not applicable to {subtype}");
     for attr in na_attrs {
-        let extractor = match attr.as_str() {
-            "native_text" => "extract-3",
-            "ocr" => "tesseract-eng-1",
-            "visual_embed" => "clip-vit-base-patch32-int8-6b7c523-pre1",
-            _ => "metadata-1",
-        };
+        let extractor = builtin_legacy_extractor(attr);
+        let pver = registry.active_version(attr).unwrap_or(extractor);
         c.execute(
-            "INSERT OR IGNORE INTO asset_attributes(hash,attribute,status,extractor,updated_at,detail)
-             VALUES(?,?,'not_applicable',?,?,?)",
-            params![hash, attr, extractor, now, detail],
+            "INSERT OR IGNORE INTO asset_attributes(hash,attribute,status,extractor,updated_at,detail,plugin_id,plugin_version)
+             VALUES(?,?,'not_applicable',?,?,?,?,?)",
+            params![hash, attr, extractor, now, detail, attr, pver],
         )?;
     }
     Ok(())
@@ -1213,9 +1509,10 @@ pub fn index(
     opts: Index,
     storage_mode: storage::StorageMode,
     work_dir_opt: Option<&Path>,
+    registry: &plugin::PluginRegistry,
 ) -> Result<(Value, i32)> {
     let start = std::time::Instant::now();
-    let plan = parse_attribute_plan(&opts)?;
+    let plan = parse_attribute_plan_with_registry(&opts, registry)?;
     let min_size_bytes = match opts.min_size.as_deref() {
         Some(spec) => Some(parse_min_size(spec)?),
         None => None,
@@ -1288,6 +1585,9 @@ pub fn index(
 
     check_no_photoslibrary(&root)?;
     checkout_guard(&root)?;
+    if let Some(pdir) = registry.plugin_dir() {
+        plugin::validate_plugin_dir_separate(pdir, std::slice::from_ref(&root))?;
+    }
     storage::validate_home_for_index(home_raw, home, &root, storage_mode, opts.allow_home_in_root)?;
     if opts.allow_home_in_root {
         for fc in &deduped_files {
@@ -1702,7 +2002,7 @@ pub fn index(
             .take(selected_count.min(50))
             .filter_map(|(p, kind, sz)| {
                 let subtype = file_subtype(p, kind);
-                let (app, na) = plan.resolve_for(kind, subtype);
+                let (app, na) = plan.resolve_for_with_registry(kind, subtype, registry);
                 p.strip_prefix(&root)
                     .ok()
                     .and_then(|rel| rel.to_str())
@@ -1832,11 +2132,13 @@ pub fn index(
     let mut processed_new: u64 = 0;
     let mut deferred: i64 = 0;
     let mut had_file_io_error = false;
+    let mut plugin_upgrades: i64 = 0;
+    let mut plugins_run: BTreeMap<String, i64> = BTreeMap::new();
     let now = storage::now_iso();
 
     for (path, kind, sz) in paths {
         let subtype = file_subtype(&path, kind);
-        let (req_applicable, req_na) = plan.resolve_for(kind, subtype);
+        let (req_applicable, req_na) = plan.resolve_for_with_registry(kind, subtype, registry);
         let mut req_all = req_applicable.clone();
         req_all.extend(req_na.iter().cloned());
 
@@ -1883,8 +2185,14 @@ pub fn index(
                 if prev_stamp == &signature {
                     let attrs_complete = match prev_hash {
                         Some(h) if prev_err.is_none() => {
-                            let existing = load_asset_attrs(&c, h)?;
-                            req_all.is_subset(&existing)
+                            let vers = load_asset_plugin_versions(&c, h)?;
+                            let app_ok = req_applicable
+                                .iter()
+                                .all(|p| is_plugin_up_to_date(&vers, p, registry));
+                            let na_ok = req_na
+                                .iter()
+                                .all(|p| vers.get(p).is_some_and(|(st, _)| st == "not_applicable"));
+                            app_ok && na_ok
                         }
                         _ => true,
                     };
@@ -1989,16 +2297,21 @@ pub fn index(
                 r.get(0)
             })
             .optional()?;
-        let existing_settled = if existing_asset.is_some() {
-            load_asset_attrs(&c, &hash)?
+        let existing_versions = if existing_asset.is_some() {
+            load_asset_plugin_versions(&c, &hash)?
         } else {
-            BTreeSet::new()
+            BTreeMap::new()
         };
-        let existing_populated = if existing_asset.is_some() {
-            load_asset_populated_attrs(&c, &hash)?
-        } else {
-            BTreeSet::new()
-        };
+        let existing_settled: BTreeSet<String> = existing_versions
+            .iter()
+            .filter(|(_, (st, _))| st == "populated" || st == "not_applicable")
+            .map(|(k, _)| k.clone())
+            .collect();
+        let existing_populated: BTreeSet<String> = existing_versions
+            .iter()
+            .filter(|(_, (st, _))| st == "populated")
+            .map(|(k, _)| k.clone())
+            .collect();
         let same_path_prev = prev
             .as_ref()
             .and_then(|(_, _, h)| h.as_deref())
@@ -2011,14 +2324,45 @@ pub fn index(
         let incompatible_existing = existing_asset.is_some()
             && existing_populated
                 .iter()
+                .filter(|a| plugin::PluginRegistry::is_core_builtin(a))
                 .any(|a| !is_applicable(a, kind, subtype));
-        let needs_extract = !req_applicable.is_empty()
-            && !incompatible_existing
-            && (existing_asset.is_none() || !req_applicable.is_subset(&existing_settled));
+        let mut stale_builtins: BTreeSet<String> = BTreeSet::new();
+        let mut stale_externals: Vec<String> = Vec::new();
+        let mut upgraded_from: BTreeMap<String, String> = BTreeMap::new();
+        for p in &req_applicable {
+            if is_plugin_up_to_date(&existing_versions, p, registry) {
+                continue;
+            }
+            if let Some((st, old_ver)) = existing_versions.get(p) {
+                if st == "populated" && registry.active_version(p).is_some_and(|nv| nv != old_ver) {
+                    upgraded_from.insert(p.clone(), old_ver.clone());
+                }
+            }
+            if plugin::PluginRegistry::is_core_builtin(p) {
+                if !incompatible_existing {
+                    stale_builtins.insert(p.clone());
+                }
+            } else if registry.is_external(p) {
+                stale_externals.push(p.clone());
+            }
+        }
+        stale_externals.sort();
+        let needs_builtin = !stale_builtins.is_empty();
+        let needs_external = !stale_externals.is_empty();
+        let needs_extract = needs_builtin || needs_external;
 
-        let mut reason = None;
-        let mut data = None;
-        let mut eff_attrs = existing_populated.clone();
+        let mut reason: Option<String> = None;
+        let mut data: Option<Value> = None;
+        let mut external_outputs: Vec<plugin::ExternalRunOutput> = Vec::new();
+        let mut external_failures: Vec<(String, String)> = Vec::new();
+        let mut eff_attrs: BTreeSet<String> = existing_populated
+            .iter()
+            .filter(|a| plugin::PluginRegistry::is_core_builtin(a))
+            .cloned()
+            .collect();
+        let mut run_ocr = false;
+        let mut run_embed = false;
+        let mut run_native = false;
         let (outcome_key, outcome_err): (&'static str, Option<(String, bool)>) = if !needs_extract {
             if let Some(err) = &preserved_prev_err {
                 ("failed", Some((err.clone(), true)))
@@ -2030,25 +2374,45 @@ pub fn index(
                 ("duplicate", None)
             }
         } else {
-            for a in &req_applicable {
-                eff_attrs.insert(a.clone());
-            }
-            let use_ocr = eff_attrs.contains("ocr") && is_applicable("ocr", kind, subtype);
-            let use_embed =
-                eff_attrs.contains("visual_embed") && is_applicable("visual_embed", kind, subtype);
-            let use_native =
-                eff_attrs.contains("native_text") && is_applicable("native_text", kind, subtype);
-            if use_embed {
-                ensure!(
-                    std::env::var_os("SIFT_MODELS").is_some(),
-                    "capability_unavailable: set SIFT_MODELS"
-                );
-            }
-            if let Some(w) = &mut worker {
-                if (use_ocr && !probed_ocr) || (use_embed && !probed_embed) {
-                    w.call(json!({"probe":true,"embed":use_embed,"ocr":use_ocr}))?;
-                    probed_ocr |= use_ocr;
-                    probed_embed |= use_embed;
+            if needs_builtin {
+                for a in &stale_builtins {
+                    eff_attrs.insert(a.clone());
+                }
+                run_ocr = stale_builtins.contains("ocr") && is_applicable("ocr", kind, subtype);
+                run_embed = stale_builtins.contains("visual_embed")
+                    && is_applicable("visual_embed", kind, subtype);
+                run_native = stale_builtins.contains("native_text")
+                    && is_applicable("native_text", kind, subtype);
+                if run_embed {
+                    ensure!(
+                        std::env::var_os("SIFT_MODELS").is_some(),
+                        "capability_unavailable: set SIFT_MODELS"
+                    );
+                }
+                if let Some(w) = &mut worker {
+                    if (run_ocr && !probed_ocr) || (run_embed && !probed_embed) {
+                        w.call(json!({"probe":true,"embed":run_embed,"ocr":run_ocr}))?;
+                        probed_ocr |= run_ocr;
+                        probed_embed |= run_embed;
+                        if opts.debug {
+                            log_event(
+                                &c,
+                                &run_id,
+                                "debug",
+                                "worker_probe",
+                                Some(&alias),
+                                Some(rel),
+                                Some(&hash),
+                                "python worker capabilities probed",
+                                Some(json!({"ocr": run_ocr, "embed": run_embed, "reused": true})),
+                            )?;
+                        }
+                    }
+                } else {
+                    let mut w = Worker::start()?;
+                    w.call(json!({"probe":true,"embed":run_embed,"ocr":run_ocr}))?;
+                    probed_ocr = run_ocr;
+                    probed_embed = run_embed;
                     if opts.debug {
                         log_event(
                             &c,
@@ -2058,44 +2422,44 @@ pub fn index(
                             Some(&alias),
                             Some(rel),
                             Some(&hash),
-                            "python worker capabilities probed",
-                            Some(json!({"ocr": use_ocr, "embed": use_embed, "reused": true})),
+                            "python worker started and probed",
+                            Some(json!({"ocr": run_ocr, "embed": run_embed, "reused": false})),
                         )?;
                     }
+                    worker = Some(w);
                 }
-            } else {
-                let mut w = Worker::start()?;
-                w.call(json!({"probe":true,"embed":use_embed,"ocr":use_ocr}))?;
-                probed_ocr = use_ocr;
-                probed_embed = use_embed;
-                if opts.debug {
-                    log_event(
-                        &c,
-                        &run_id,
-                        "debug",
-                        "worker_probe",
-                        Some(&alias),
-                        Some(rel),
-                        Some(&hash),
-                        "python worker started and probed",
-                        Some(json!({"ocr": use_ocr, "embed": use_embed, "reused": false})),
-                    )?;
+                let mut r = worker.as_mut().unwrap().call(json!({
+                    "path": path,
+                    "media": kind,
+                    "ocr": run_ocr,
+                    "embed": run_embed,
+                    "native_text": run_native,
+                    "stride": opts.stride_ms
+                }))?;
+                if let Some(err) = r["error"].as_str() {
+                    reason = Some(err.to_owned());
+                } else {
+                    data = Some(r["ok"].take());
                 }
-                worker = Some(w);
             }
-            let mut r = worker.as_mut().unwrap().call(json!({
-                "path": path,
-                "media": kind,
-                "ocr": use_ocr,
-                "embed": use_embed,
-                "native_text": use_native,
-                "stride": opts.stride_ms
-            }))?;
-            if let Some(err) = r["error"].as_str() {
-                reason = Some(err.to_owned());
-                ("failed", Some((err.to_owned(), false)))
+            if needs_external && reason.is_none() {
+                for ext_id in &stale_externals {
+                    let spec = registry.get(ext_id).unwrap();
+                    match plugin::run_external_plugin(spec, &path, &hash, kind, subtype) {
+                        Ok(out) => external_outputs.push(out),
+                        Err(e) => {
+                            let msg: String = e.to_string().chars().take(160).collect();
+                            external_failures.push((ext_id.clone(), msg.clone()));
+                            if reason.is_none() {
+                                reason = Some(msg);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(err) = &reason {
+                ("failed", Some((err.clone(), false)))
             } else {
-                data = Some(r["ok"].take());
                 ("indexed", None)
             }
         };
@@ -2145,11 +2509,31 @@ pub fn index(
         } else {
             "sha-only".to_string()
         };
-        let tx = c.transaction()?;
         let is_enrichment_failure = existing_asset.is_some() && reason.is_some();
+        let preserved_segs = if data.is_some() && existing_asset.is_some() {
+            load_preserved_builtin_segments(&c, &hash)?
+        } else {
+            BTreeMap::new()
+        };
+        let tx = c.transaction()?;
         if let Some(data) = data {
-            save(&tx, &hash, kind, &eff_policy, &data, &eff_attrs)?;
-            record_na_attrs(&tx, &hash, &req_na, subtype, &now)?;
+            save_builtin_with_preservation(
+                &tx,
+                &hash,
+                kind,
+                &eff_policy,
+                &data,
+                &stale_builtins,
+                run_ocr,
+                run_embed,
+                run_native,
+                &preserved_segs,
+                registry,
+            )?;
+            record_na_attrs(&tx, &hash, &req_na, subtype, &now, registry)?;
+            for pid in &stale_builtins {
+                *plugins_run.entry(pid.clone()).or_insert(0) += 1;
+            }
         } else if !needs_extract {
             if existing_asset.is_none() {
                 tx.execute(
@@ -2157,19 +2541,68 @@ pub fn index(
                     params![hash, kind],
                 )?;
             }
-            record_na_attrs(&tx, &hash, &req_na, subtype, &now)?;
+            record_na_attrs(&tx, &hash, &req_na, subtype, &now, registry)?;
+        } else if existing_asset.is_none() && !external_outputs.is_empty() {
+            tx.execute(
+                "INSERT INTO assets(hash,media,policy,captured,lat,lon) VALUES(?,?,?,NULL,NULL,NULL)",
+                params![hash, kind, "plugin-only"],
+            )?;
+            record_na_attrs(&tx, &hash, &req_na, subtype, &now, registry)?;
+        }
+        for ext_out in &external_outputs {
+            save_external_plugin_output(&tx, &hash, kind, ext_out, &now)?;
+            *plugins_run.entry(ext_out.plugin_id.clone()).or_insert(0) += 1;
+        }
+        if !external_failures.is_empty() {
+            for (ext_id, err_msg) in &external_failures {
+                let pver = registry.active_version(ext_id).unwrap_or("unknown");
+                tx.execute(
+                    "INSERT INTO asset_attributes(hash,attribute,status,extractor,updated_at,detail,plugin_id,plugin_version)
+                     VALUES(?1,?2,'failed',?3,?4,?5,?2,?3)
+                     ON CONFLICT(hash,attribute) DO UPDATE SET
+                     status='failed',updated_at=excluded.updated_at,detail=excluded.detail,
+                     plugin_id=excluded.plugin_id,plugin_version=excluded.plugin_version",
+                    params![hash, ext_id, pver, now, err_msg],
+                )?;
+            }
+        }
+        if !upgraded_from.is_empty() && reason.is_none() {
+            plugin_upgrades += 1;
+            for (pid, old_ver) in &upgraded_from {
+                let to_ver = registry.active_version(pid).unwrap_or("unknown");
+                log_event(
+                    &tx,
+                    &run_id,
+                    "info",
+                    "plugin_upgrade",
+                    Some(&alias),
+                    Some(rel),
+                    Some(&hash),
+                    "plugin upgraded for affected asset",
+                    Some(json!({
+                        "plugin_id": pid,
+                        "from_version": old_ver,
+                        "to_version": to_ver,
+                        "media": kind,
+                        "subtype": subtype
+                    })),
+                )?;
+            }
         }
         if is_enrichment_failure {
             // Preserve existing valid search visibility when adding optional attributes fails.
             let err_msg = reason.as_deref().unwrap_or("enrichment_failed");
             for attr in &req_applicable {
                 if !existing_settled.contains(attr) {
+                    let pver = registry.active_version(attr).unwrap_or("extract-3");
+                    let extractor = builtin_legacy_extractor(attr);
                     tx.execute(
-                        "INSERT INTO asset_attributes(hash,attribute,status,extractor,updated_at,detail)
-                         VALUES(?,?,'failed','extract-3',?,?)
+                        "INSERT INTO asset_attributes(hash,attribute,status,extractor,updated_at,detail,plugin_id,plugin_version)
+                         VALUES(?,?,'failed',?,?,?,?,?)
                          ON CONFLICT(hash,attribute) DO UPDATE SET
-                         status='failed',updated_at=excluded.updated_at,detail=excluded.detail",
-                        params![hash, attr, now, err_msg],
+                         status='failed',updated_at=excluded.updated_at,detail=excluded.detail,
+                         plugin_id=excluded.plugin_id,plugin_version=excluded.plugin_version",
+                        params![hash, attr, extractor, now, err_msg, attr, pver],
                     )?;
                 }
             }
@@ -2353,6 +2786,8 @@ pub fn index(
         "errors": errors,
         "elapsed_ms": elapsed_ms,
         "policy": policy,
+        "plugin_upgrades": plugin_upgrades,
+        "plugins_run": plugins_run,
         "enumeration_complete": enumeration_complete,
         "enumeration_errors": walk_res.enumeration_errors,
         "retried_recoveries": walk_res.retried_recoveries,
@@ -2376,6 +2811,7 @@ pub fn index(
         out["partial"] = json!(is_partial);
     } else if is_partial
         || opts.attributes.is_some()
+        || opts.plugins.is_some()
         || !warnings.is_empty()
         || !enumeration_complete
         || include_all_files
@@ -2456,6 +2892,7 @@ mod tests {
             ocr,
             embed,
             attributes: attributes.map(str::to_string),
+            plugins: None,
             min_size: None,
             sort: SortOrder::Name,
             max_files: None,
