@@ -810,7 +810,7 @@ def main() -> None:
         rc, q9_ins, _ = _run([sift_bin, "--home", str(q9_home), "inspect", q9_h8, "--human"], env=no_models_env)
         assert rc == 0 and "inv_cls" in q9_ins and "failed" in q9_ins and "unsupported_layout" in q9_ins, q9_ins
         rc, q9_st, _ = _run([sift_bin, "--home", str(q9_home), "--plugin-dir", str(q9_pdir), "status", "--human"], env=no_models_env)
-        assert rc == 0 and "Failed plugins on indexed files (1):" in q9_st and "weird_doc.txt" in q9_st and "inv_cls" in q9_st, q9_st
+        assert rc == 0 and "Failed plugin records (1):" in q9_st and "weird_doc.txt" in q9_st and "inv_cls" in q9_st, q9_st
         rc, q9_pl, _ = _run([sift_bin, "--home", str(q9_home), "--plugin-dir", str(q9_pdir), "plugins", "--human"], env=no_models_env)
         assert rc == 0 and "failed=1" in q9_pl, q9_pl
         # Re-running at same v1.0.0 must NOT endlessly retry inv_cls

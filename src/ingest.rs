@@ -2490,6 +2490,19 @@ pub fn index(
                                 .all(|p| vers.get(p).is_some_and(|(st, _)| st == "not_applicable"));
                             app_ok && na_ok
                         }
+                        Some(h) => {
+                            // If a non-isolated external plugin failed previously and its version has since
+                            // bumped, retry automatically instead of staying permanently cached as failed.
+                            let vers = load_asset_plugin_versions(&c, h)?;
+                            let has_bumped_failed_ext = req_applicable.iter().any(|p| {
+                                registry.is_external(p)
+                                    && registry.active_version(p).is_some_and(|nv| {
+                                        vers.get(p)
+                                            .is_some_and(|(st, ov)| st == "failed" && ov != nv)
+                                    })
+                            });
+                            !has_bumped_failed_ext
+                        }
                         _ => true,
                     };
                     if attrs_complete {
@@ -2863,7 +2876,7 @@ pub fn index(
                     "INSERT INTO asset_attributes(hash,attribute,status,extractor,updated_at,detail,plugin_id,plugin_version)
                      VALUES(?1,?2,'failed',?3,?4,?5,?2,?3)
                      ON CONFLICT(hash,attribute) DO UPDATE SET
-                     status='failed',updated_at=excluded.updated_at,detail=excluded.detail,
+                     status='failed',extractor=excluded.extractor,updated_at=excluded.updated_at,detail=excluded.detail,
                      plugin_id=excluded.plugin_id,plugin_version=excluded.plugin_version",
                     params![hash, ext_id, pver, now, err_msg],
                 )?;

@@ -166,14 +166,20 @@ pub fn status(c: &Connection) -> Result<Value> {
                 "SELECT count(*) FROM asset_attributes WHERE status='failed'",
             )?;
             if failed_plugins_total > 0 {
-                let mut pst = c.prepare(
+                let sql = if has_table(c, "files") {
                     "SELECT a.attribute, a.plugin_version, a.detail,
                             (SELECT f.alias FROM files f WHERE f.hash=a.hash AND f.present=1 ORDER BY f.alias, f.path LIMIT 1),
                             (SELECT f.path FROM files f WHERE f.hash=a.hash AND f.present=1 ORDER BY f.alias, f.path LIMIT 1)
                      FROM asset_attributes a
                      WHERE a.status='failed'
-                     ORDER BY a.attribute, a.hash LIMIT 20",
-                )?;
+                     ORDER BY a.attribute, a.hash LIMIT 20"
+                } else {
+                    "SELECT a.attribute, a.plugin_version, a.detail, NULL, NULL
+                     FROM asset_attributes a
+                     WHERE a.status='failed'
+                     ORDER BY a.attribute, a.hash LIMIT 20"
+                };
+                let mut pst = c.prepare(sql)?;
                 let mut pr = pst.query([])?;
                 while let Some(r) = pr.next()? {
                     failed_plugins.push(json!({
@@ -2788,7 +2794,7 @@ pub fn format_status_human(res: &Value) -> String {
         let total_fp = res["failed_plugins_total"]
             .as_u64()
             .unwrap_or(fps.len() as u64);
-        lines.push(format!("Failed plugins on indexed files ({total_fp}):"));
+        lines.push(format!("Failed plugin records ({total_fp}):"));
         for f in fps.iter().take(20) {
             let pid = strip_control(f["plugin_id"].as_str().unwrap_or("?"));
             let pver = strip_control(f["plugin_version"].as_str().unwrap_or(""));

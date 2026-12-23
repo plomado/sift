@@ -273,7 +273,7 @@ def recognize(im):
     base_words = _ocr_word_score(sparse)
     base_clean = _ocr_clean_word_score(sparse)
     base_alnum = sum(ch.isalnum() for ch in sparse)
-    if (base_alnum < 15 or base_words < 3) and _looks_like_light_document(work_im):
+    if (base_alnum < 15 or base_words < 3 or base_clean < 3) and _looks_like_light_document(work_im):
         best_rot = ((base_clean, base_words), sparse, work_im)
         for deg in (90, 180, 270):
             rot_im = im.rotate(deg, expand=True)
