@@ -1243,8 +1243,20 @@ fn save_builtin_with_preservation(
                         .filter(|k| k != "unknown")
                         .collect();
                     if let Some(new_ks) = part["kinds"].as_array() {
+                        let has_new_legal = new_ks
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .any(|k| k == "legal");
+                        if has_new_legal {
+                            ks.retain(|k| k != "invoice");
+                        }
                         for nk in new_ks.iter().filter_map(Value::as_str) {
-                            if (nk == "legal" || nk == "invoice") && !ks.iter().any(|x| x == nk) {
+                            if (nk == "legal"
+                                || (nk == "invoice"
+                                    && !has_new_legal
+                                    && !ks.iter().any(|x| x == "legal")))
+                                && !ks.iter().any(|x| x == nk)
+                            {
                                 ks.push(nk.to_string());
                             }
                         }
@@ -1349,6 +1361,15 @@ fn save_builtin_with_preservation(
             "media": media
         })
         .to_string();
+        if !keep_prev_text
+            && new_method == "ocr"
+            && prev_seg.is_some_and(|ps| ps.method == "native_text")
+        {
+            c.execute(
+                "DELETE FROM plugin_records WHERE hash=?1 AND plugin_id='native_text' AND locator=?2",
+                params![hash, loc],
+            )?;
+        }
         c.execute(
             "INSERT INTO plugin_records(hash,plugin_id,plugin_version,locator,status,metadata_json,text_body,kinds,evidence,produced_at)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)

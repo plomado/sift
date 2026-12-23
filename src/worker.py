@@ -1079,9 +1079,10 @@ def extract(path, media, ocr, embed, stride, native_text=True):
                         elif raw_stripped and len(ocr_stripped) > len(raw_stripped) + 20:
                             text = f"{raw_stripped}\n{ocr_stripped}" if native_text else ocr_text
                             method = "ocr"
-                combined_for_cls = text if (text.strip() and raw_stripped not in text) else (
-                    f"{raw_stripped}\n{text}" if (raw_stripped and text.strip() and method == "ocr" and not native_text) else (text or raw_text)
-                )
+                if raw_stripped and text.strip() and method == "ocr" and not native_text and raw_stripped not in text:
+                    combined_for_cls = f"{raw_stripped}\n{text}"
+                else:
+                    combined_for_cls = text or raw_text
                 combined_texts.append(combined_for_cls)
                 parts.append(segment(dict(type="page", page=n + 1), text, method))
                 page.close()

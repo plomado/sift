@@ -324,11 +324,13 @@ fn jump_suffix(loc: &Value) -> String {
 
 fn group_hits_by_file(hits: Vec<Value>) -> Vec<Value> {
     let mut order: Vec<String> = Vec::new();
+    let mut ungrouped: Vec<Value> = Vec::new();
     let mut by_asset: std::collections::HashMap<String, (Value, usize, Vec<String>)> =
         std::collections::HashMap::new();
     for h in hits {
         let key = h["asset_id"].as_str().unwrap_or("").to_string();
         if key.is_empty() {
+            ungrouped.push(h);
             continue;
         }
         if let Some((_, count, others)) = by_asset.get_mut(&key) {
@@ -342,7 +344,7 @@ fn group_hits_by_file(hits: Vec<Value>) -> Vec<Value> {
             by_asset.insert(key, (h, 1, Vec::new()));
         }
     }
-    order
+    let mut out: Vec<Value> = order
         .into_iter()
         .filter_map(|key| {
             let (mut primary, count, mut others) = by_asset.remove(&key)?;
@@ -360,7 +362,9 @@ fn group_hits_by_file(hits: Vec<Value>) -> Vec<Value> {
             }
             Some(primary)
         })
-        .collect()
+        .collect();
+    out.extend(ungrouped);
+    out
 }
 
 fn search_inner(
@@ -1428,7 +1432,7 @@ fn expand_unquoted_token(tok: &str, next_tok: Option<&str>) -> (String, usize) {
             let ow = ow.unwrap();
             return (
                 format!(
-                    "(({} {}) OR {})",
+                    "(({} + {}) OR {})",
                     quote_fts(&tw),
                     quote_fts(&ow),
                     quote_fts(&val.to_string())
@@ -1447,7 +1451,7 @@ fn expand_unquoted_token(tok: &str, next_tok: Option<&str>) -> (String, usize) {
             let val = tens + ones;
             return (
                 format!(
-                    "(({} {}) OR {})",
+                    "(({} + {}) OR {})",
                     quote_fts(left),
                     quote_fts(right),
                     quote_fts(&val.to_string())
@@ -1473,7 +1477,7 @@ fn expand_unquoted_token(tok: &str, next_tok: Option<&str>) -> (String, usize) {
                     None => (format!("({} OR {})", quote_fts(&low), quote_fts(&tw)), 1),
                     Some(o) => (
                         format!(
-                            "({} OR ({} {}))",
+                            "({} OR ({} + {}))",
                             quote_fts(&low),
                             quote_fts(&tw),
                             quote_fts(&o)
@@ -1646,25 +1650,29 @@ pub fn format_hits_human(res: &Value) -> String {
                         })
                         .unwrap_or("<unknown>"),
                 );
-                let media = h["media"].as_str().unwrap_or("other");
-                let kinds = h["kinds"]
-                    .as_array()
-                    .map(|ks| {
-                        ks.iter()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .unwrap_or_default();
-                let pver = h["plugin_version"].as_str().unwrap_or("");
+                let media = strip_control(h["media"].as_str().unwrap_or("other"));
+                let kinds = strip_control(
+                    &h["kinds"]
+                        .as_array()
+                        .map(|ks| {
+                            ks.iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default(),
+                );
+                let pver = strip_control(h["plugin_version"].as_str().unwrap_or(""));
                 let total_str = h["evidence"]
                     .as_array()
                     .and_then(|ev| ev.iter().find(|e| e["field"] == "total_candidate"))
                     .and_then(|e| e.get("value"))
                     .map(|v| {
-                        let dec = v["decimal"].as_str().unwrap_or("");
+                        let dec = strip_control(v["decimal"].as_str().unwrap_or(""));
                         match v["currency"].as_str() {
-                            Some(cur) if !cur.is_empty() => format!("  total: {cur} {dec}"),
+                            Some(cur) if !cur.is_empty() => {
+                                format!("  total: {} {dec}", strip_control(cur))
+                            }
                             _ => format!("  total: {dec}"),
                         }
                     })
@@ -1730,7 +1738,9 @@ pub fn format_hits_human(res: &Value) -> String {
                     let pairs: Vec<String> = fields
                         .iter()
                         .zip(vals.iter())
-                        .map(|(k, v)| format!("{k}={v}"))
+                        .map(|(k, v)| {
+                            format!("{}={}", strip_control(k), strip_control(&v.to_string()))
+                        })
                         .collect();
                     lines.push(format!("#{}  {}", idx + 1, pairs.join("  ")));
                 }
@@ -1738,12 +1748,20 @@ pub fn format_hits_human(res: &Value) -> String {
         }
     }
     if let Some(warns) = res["warnings"].as_array() {
-        let ws: Vec<&str> = warns.iter().filter_map(Value::as_str).collect();
+        let ws: Vec<String> = warns
+            .iter()
+            .filter_map(Value::as_str)
+            .map(strip_control)
+            .collect();
         if !ws.is_empty() {
             lines.push(format!("warnings: {}", ws.join(", ")));
         }
     }
     lines.join("\n") + "\n"
+}
+
+fn posix_quote(s: &str) -> String {
+    format!("'{}'", strip_control(s).replace('\'', "'\\''"))
 }
 
 pub fn format_plugins_human(res: &Value) -> String {
@@ -1762,10 +1780,11 @@ pub fn format_plugins_human(res: &Value) -> String {
     }
     let mut total_stale: i64 = 0;
     for p in arr {
-        let id = p["id"].as_str().unwrap_or("?");
-        let ver = p["version"].as_str().unwrap_or("?");
-        let status = p["status"].as_str().unwrap_or("core");
-        let kind = p["kind"].as_str().unwrap_or("builtin");
+        let id = strip_control(p["id"].as_str().unwrap_or("?"));
+        let raw_ver = p["version"].as_str().unwrap_or("?");
+        let ver = strip_control(raw_ver);
+        let status = strip_control(p["status"].as_str().unwrap_or("core"));
+        let kind = strip_control(p["kind"].as_str().unwrap_or("builtin"));
         let enabled = if p["enabled_by_default"].as_bool() == Some(true) {
             "default"
         } else {
@@ -1782,7 +1801,7 @@ pub fn format_plugins_human(res: &Value) -> String {
                     if let Some(by_ver) = p["indexed_by_version"].as_object() {
                         let stale_parts: Vec<String> = by_ver
                             .iter()
-                            .filter(|(k, _)| k.as_str() != ver)
+                            .filter(|(k, _)| k.as_str() != raw_ver)
                             .map(|(k, v)| {
                                 format!("{} ({})", strip_control(k), v.as_i64().unwrap_or(0))
                             })
@@ -1801,9 +1820,9 @@ pub fn format_plugins_human(res: &Value) -> String {
         ));
     }
     if total_stale > 0 {
-        let home_str = res["catalog_home"]
+        let home_arg = res["catalog_home"]
             .as_str()
-            .map(strip_control)
+            .map(posix_quote)
             .unwrap_or_else(|| "<STATE>".to_string());
         let need_ocr = arr
             .iter()
@@ -1814,33 +1833,56 @@ pub fn format_plugins_human(res: &Value) -> String {
         let need_ext = arr
             .iter()
             .any(|p| p["kind"] == "external" && p["stale_assets"].as_i64().unwrap_or(0) > 0);
+        let stale_opt_in: Vec<String> = arr
+            .iter()
+            .filter(|p| {
+                p["kind"] == "external"
+                    && p["enabled_by_default"].as_bool() != Some(true)
+                    && p["stale_assets"].as_i64().unwrap_or(0) > 0
+            })
+            .filter_map(|p| p["id"].as_str().map(strip_control))
+            .collect();
         let mut extra_flags = String::new();
         if need_ext {
             if let Some(pd) = res["plugin_dir"].as_str() {
-                extra_flags.push_str(&format!(" --plugin-dir \"{}\"", strip_control(pd)));
+                extra_flags.push_str(&format!(" --plugin-dir {}", posix_quote(pd)));
             }
         }
         let mut idx_flags = String::new();
-        if need_ocr {
-            idx_flags.push_str(" --ocr");
-        }
-        if need_embed {
-            idx_flags.push_str(" --embed");
+        if !stale_opt_in.is_empty() {
+            let mut csv: Vec<String> = vec!["metadata".into(), "native_text".into()];
+            if need_ocr {
+                csv.push("ocr".into());
+            }
+            if need_embed {
+                csv.push("visual_embed".into());
+            }
+            for s in stale_opt_in {
+                csv.push(s);
+            }
+            idx_flags.push_str(&format!(" --plugins {}", posix_quote(&csv.join(","))));
+        } else {
+            if need_ocr {
+                idx_flags.push_str(" --ocr");
+            }
+            if need_embed {
+                idx_flags.push_str(" --embed");
+            }
         }
         if let Some(srcs) = res["sources"].as_array().filter(|s| !s.is_empty()) {
             lines.push(format!(
                 "\nNext: re-run to upgrade only the {total_stale} stale asset(s):"
             ));
             for s in srcs {
-                let alias = strip_control(s["alias"].as_str().unwrap_or("<ALIAS>"));
-                let root = strip_control(s["root"].as_str().unwrap_or("<DIR>"));
+                let alias = posix_quote(s["alias"].as_str().unwrap_or("<ALIAS>"));
+                let root = posix_quote(s["root"].as_str().unwrap_or("<DIR>"));
                 lines.push(format!(
-                    "  sift --home \"{home_str}\"{extra_flags} index --source {alias} --root \"{root}\"{idx_flags}"
+                    "  sift --home {home_arg}{extra_flags} index --source {alias} --root {root}{idx_flags}"
                 ));
             }
         } else {
             lines.push(format!(
-                "\nNext: re-run `sift --home \"{home_str}\"{extra_flags} index --source <ALIAS> --root <DIR>{idx_flags}` to upgrade only the {total_stale} stale asset(s)."
+                "\nNext: re-run `sift --home {home_arg}{extra_flags} index --source <ALIAS> --root <DIR>{idx_flags}` to upgrade only the {total_stale} stale asset(s)."
             ));
         }
     }
@@ -1878,15 +1920,17 @@ pub fn format_inspect_human(res: &Value) -> String {
     let hit = &res["hit"];
     let jump = strip_control(hit["jump"].as_str().unwrap_or("<unknown>"));
     let media = strip_control(hit["media"].as_str().unwrap_or("other"));
-    let kinds = hit["kinds"]
-        .as_array()
-        .map(|ks| {
-            ks.iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .unwrap_or_default();
+    let kinds = strip_control(
+        &hit["kinds"]
+            .as_array()
+            .map(|ks| {
+                ks.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default(),
+    );
     let pver = strip_control(hit["plugin_version"].as_str().unwrap_or(""));
     lines.push(format!("Hit: {jump}  [{media} | {kinds}]  ({pver})"));
     lines.push(format!(
@@ -1916,9 +1960,10 @@ pub fn format_inspect_human(res: &Value) -> String {
     if let Some(details) = res["attributes"]["details"].as_object() {
         lines.push("Plugins on this asset:".to_string());
         for (attr, info) in details {
+            let attr_s = strip_control(attr);
             let st = strip_control(info["status"].as_str().unwrap_or(""));
             let pv = strip_control(info["plugin_version"].as_str().unwrap_or(""));
-            lines.push(format!("  - {attr:<16} {st:<15} {pv}"));
+            lines.push(format!("  - {attr_s:<16} {st:<15} {pv}"));
         }
     }
     if let Some(recs) = res["plugin_records"].as_array().filter(|a| !a.is_empty()) {
@@ -1927,15 +1972,17 @@ pub fn format_inspect_human(res: &Value) -> String {
             let pv = strip_control(r["plugin_version"].as_str().unwrap_or(""));
             let st = strip_control(r["status"].as_str().unwrap_or(""));
             let ll = format_locator_label(&r["locator"]);
-            let ks = r["kinds"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(",")
-                })
-                .unwrap_or_default();
+            let ks = strip_control(
+                &r["kinds"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default(),
+            );
             lines.push(format!("  - {ll:<12} {st:<8} [{ks}]  {pv}"));
         }
         if recs.len() > 12 {
@@ -1991,9 +2038,10 @@ pub fn format_asset_human(res: &Value) -> String {
     if let Some(details) = res["attributes"]["details"].as_object() {
         lines.push("Plugins on this asset:".to_string());
         for (attr, info) in details {
+            let attr_s = strip_control(attr);
             let st = strip_control(info["status"].as_str().unwrap_or(""));
             let pv = strip_control(info["plugin_version"].as_str().unwrap_or(""));
-            lines.push(format!("  - {attr:<16} {st:<15} {pv}"));
+            lines.push(format!("  - {attr_s:<16} {st:<15} {pv}"));
         }
     }
     if let Some(segs) = res["segments"].as_array().filter(|a| !a.is_empty()) {
@@ -2001,15 +2049,17 @@ pub fn format_asset_human(res: &Value) -> String {
         for s in segs.iter().take(12) {
             let ll = format_locator_label(&s["locator"]);
             let method = strip_control(s["method"].as_str().unwrap_or(""));
-            let ks = s["kinds"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(",")
-                })
-                .unwrap_or_default();
+            let ks = strip_control(
+                &s["kinds"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default(),
+            );
             lines.push(format!("  - {ll:<12} {method:<14} [{ks}]"));
         }
         if segs.len() > 12 {
@@ -2397,14 +2447,14 @@ mod tests {
         assert_eq!(
             build_fts_query("twenty four inches"),
             (
-                "((\"twenty\" \"four\") OR \"24\") AND \"inches\"".to_string(),
+                "((\"twenty\" + \"four\") OR \"24\") AND \"inches\"".to_string(),
                 Some("twenty four inches".to_string())
             )
         );
         assert_eq!(
             build_fts_query("twenty-four inches"),
             (
-                "((\"twenty\" \"four\") OR \"24\") AND \"inches\"".to_string(),
+                "((\"twenty\" + \"four\") OR \"24\") AND \"inches\"".to_string(),
                 Some("twenty-four inches".to_string())
             )
         );

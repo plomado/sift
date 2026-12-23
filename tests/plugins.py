@@ -212,7 +212,7 @@ def main() -> None:
             [sift_bin, "--home", str(home), "--plugin-dir", str(pdir), "plugins", "--stale", "--human"],
             env=no_models_env,
         )
-        assert rc == 0 and "[stored: ext_tagger/1.0.0 (4)]" in out_sh and "--source t" in out_sh and "--plugin-dir" in out_sh, f"bad stale human: {out_sh} {err_sh}"
+        assert rc == 0 and "[stored: ext_tagger/1.0.0 (4)]" in out_sh and "--source 't'" in out_sh and "--plugin-dir" in out_sh, f"bad stale human: {out_sh} {err_sh}"
 
         rc, out, err = _run(
             [sift_bin, "--home", str(home), "--plugin-dir", str(pdir), "index", "--source", "t", "--root", str(src), *idx_flags],
