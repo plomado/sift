@@ -161,7 +161,7 @@ impl PluginRegistry {
                 subtypes: vec!["photo".into(), "video".into(), "pdf".into()],
                 command: None,
                 probation_rule: None,
-                description: "Offline Tesseract OCR with dark-slate auto-inversion and targeted financial fallback.".into(),
+                description: "Offline Tesseract OCR with dark-slate auto-inversion, small-angle deskew, and targeted financial fallback.".into(),
                 provider_available: true,
             },
         );

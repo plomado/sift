@@ -578,6 +578,10 @@ def main() -> None:
         check("deskew_detects_tilt", ds_im is not None and 3.0 <= ds_deg <= 7.0, f"deg={ds_deg}")
         sk_txt = w["recognize"](sk_tilted)
         check("deskew_recovers_date", "04/12/2025" in sk_txt and "315.00" in sk_txt, f"txt={sk_txt!r}")
+        for mode in ("RGBA", "P"):
+            conv_im = sk_tilted.convert(mode)
+            ds_m, deg_m = w["_deskew_light_doc"](conv_im)
+            check(f"deskew_mode_{mode}", ds_m is not None and ds_m.mode == "RGB" and 2.0 <= abs(deg_m) <= 10.0, f"mode={ds_m.mode if ds_m else None} deg={deg_m}")
 
     if failures:
         print(f"worker_extract FAILED ({len(failures)}):")

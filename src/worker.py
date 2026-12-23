@@ -202,15 +202,16 @@ def _deskew_light_doc(im):
             best_a, best_v = deg, v
     if abs(best_a) < 2 or best_v <= zero_v * 1.30:
         return None, 0.0
-    # Fine 1-degree refinement around best coarse angle
+    # Fine 1-degree refinement clamped strictly to +-10 deg and >= 2 deg (matches recognize() gate)
     fin_a, fin_v = best_a, best_v
     for deg in (best_a - 1, best_a + 1):
-        if -12 <= deg <= 12 and deg != 0:
+        if -10 <= deg <= 10 and abs(deg) >= 2:
             v = row_var(deg)
             if v > fin_v:
                 fin_a, fin_v = deg, v
-    fill_rgb = (bg, bg, bg) if im.mode == "RGB" else bg
-    return im.rotate(fin_a, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=fill_rgb), float(fin_a)
+    rot_src = im.convert("RGB") if im.mode not in ("RGB", "L") else im
+    fill_rgb = (bg, bg, bg) if rot_src.mode == "RGB" else bg
+    return rot_src.rotate(fin_a, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=fill_rgb), float(fin_a)
 
 
 def _ocr_date_count(text):
@@ -241,19 +242,22 @@ def recognize(im):
         deskew_im, skew_deg = _deskew_light_doc(work_im)
         if deskew_im is not None and abs(skew_deg) >= 2.0:
             ds_txt = ocr_pass(deskew_im, "11")
-            base_q = (
-                _ocr_signal_score(sparse)[:2],
-                _ocr_date_count(sparse),
-                -_ocr_noise_count(sparse),
-                _ocr_word_score(sparse),
-            )
-            ds_q = (
-                _ocr_signal_score(ds_txt)[:2],
-                _ocr_date_count(ds_txt),
-                -_ocr_noise_count(ds_txt),
-                _ocr_word_score(ds_txt),
-            )
-            if ds_q[:3] >= base_q[:3] and ds_q[3] >= max(3, int(base_q[3] * 0.85)):
+            b_sig = _ocr_signal_score(sparse)[:2]
+            d_sig = _ocr_signal_score(ds_txt)[:2]
+            b_dates = _ocr_date_count(sparse)
+            d_dates = _ocr_date_count(ds_txt)
+            b_noise = _ocr_noise_count(sparse)
+            d_noise = _ocr_noise_count(ds_txt)
+            b_words = _ocr_word_score(sparse)
+            d_words = _ocr_word_score(ds_txt)
+            # Accept deskewed read when it never regresses financial signals, dates, or noise
+            # and preserves >=85% of words (handles split-word fixes like "termin ate" -> "terminate").
+            if (
+                d_sig >= b_sig
+                and d_dates >= b_dates
+                and d_noise <= b_noise
+                and d_words >= max(3, int(b_words * 0.85))
+            ):
                 sparse = ds_txt
                 work_im = deskew_im
     # Rotated-scan recovery: only on light document-like pages when baseline OCR is sparse/garbled.

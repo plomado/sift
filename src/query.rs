@@ -97,7 +97,7 @@ pub fn status(c: &Connection) -> Result<Value> {
             || counts["deferred"].as_u64().unwrap_or(0) > 0
             || counts["partial"].as_u64().unwrap_or(0) > 0
             || counts["walk_errors"].as_u64().unwrap_or(0) > 0;
-        list.push(json!({"alias":name,"available":available,"last_complete":last,"counts":counts}));
+        list.push(json!({"alias":name,"available":available,"running":running,"last_complete":last,"counts":counts}));
     }
     let has_any = scalar(c, "SELECT EXISTS(SELECT 1 FROM assets)")? == 1;
     let has_extracted = scalar(
@@ -2018,8 +2018,9 @@ pub fn format_hits_human(res: &Value) -> String {
                         "    why: {}{score_tag}{id_tag}",
                         strip_control(why)
                     ));
-                } else if !id_tag.is_empty() {
-                    lines.push(format!("    id: {}", id_tag.trim_start()));
+                } else if !score_tag.is_empty() || !id_tag.is_empty() {
+                    let meta = format!("{score_tag}{id_tag}");
+                    lines.push(format!("    id: {}", meta.trim_start()));
                 }
                 if let Some(em) = h["evidence"]
                     .as_array()
@@ -2682,6 +2683,12 @@ pub fn format_status_human(res: &Value) -> String {
                 .map(|d| format!("  last={d}"))
                 .unwrap_or_default();
             let mut reasons = Vec::new();
+            if s["available"].as_bool() != Some(true) {
+                reasons.push("offline");
+            }
+            if s["running"].as_bool() == Some(true) {
+                reasons.push("indexing in progress");
+            }
             if c["partial"].as_u64().unwrap_or(0) > 0 {
                 reasons.push("subset/single-file scan");
             }

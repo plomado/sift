@@ -763,15 +763,19 @@ def main() -> None:
         assert cp["would_upgrade"] == 2 and cp["previous_failed"] == 1 and cp["upgrade_by_plugin"] == {"doc_marker": 2}, cp
         assert _sha256(q7_home / "catalog.sqlite3") == db_sha_before, "dry-run mutated catalog!"
 
-        # Q-T8: text score in search --human, 'indexed record' label in why --human, partial reason in status --human,
+        # Q-T8: text score in search --human, 'indexed record' label in why/inspect --human, partial reason in status --human,
         # and opt-in plugin preservation note in plugins --human.
         rc, q8_sh, _ = _run([sift_bin, "--home", str(q7_home), "search", "--text", "2450", "--human"], env=no_models_env)
         assert rc == 0 and "[score " in q8_sh, q8_sh
         q8_hit8 = q8_sh.split("[hit:", 1)[1].split()[0]
         rc, q8_wh, _ = _run([sift_bin, "--home", str(q7_home), "why", q8_hit8, "--human"], env=no_models_env)
         assert rc == 0 and "indexed record" in q8_wh and "filter match" not in q8_wh, q8_wh
+        rc, q8_ih, _ = _run([sift_bin, "--home", str(q7_home), "inspect", q8_hit8, "--human"], env=no_models_env)
+        assert rc == 0 and "indexed record" in q8_ih and "filter match" not in q8_ih, q8_ih
         rc, q8_st, _ = _run([sift_bin, "--home", str(q7_home), "status", "--human"], env=no_models_env)
         assert rc == 0 and "(partial: has failures)" in q8_st, q8_st
+        rc, q8_ph, _ = _run([sift_bin, "--home", str(q5_home), "--plugin-dir", str(q5_pdir), "plugins", "--human"], env=no_models_env)
+        assert rc == 0 and "omitting an opt-in plugin on later index runs preserves its already-indexed records" in q8_ph, q8_ph
 
         # 10. Originals untouched
         for name, old_sha in orig_hashes.items():
