@@ -1,0 +1,176 @@
+"""Repeatable benchmark loops and numeric run comparisons (non-content only)."""
+
+from __future__ import annotations
+
+import json
+import statistics
+import time
+from pathlib import Path
+from typing import Any
+
+from . import HARNESS_VERSION, ensure_private_dir, guard_work_dir, write_private_json
+from .runner import run_benchmark
+
+
+def _load_history(work: Path) -> list[dict[str, Any]]:
+    hist = work / "history.jsonl"
+    if not hist.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    for line in hist.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line:
+            out.append(json.loads(line))
+    return out
+
+
+def _resolve_run_summary(work: Path, ref: str) -> dict[str, Any]:
+    if ref == "latest":
+        hist = _load_history(work)
+        if not hist:
+            raise FileNotFoundError("No runs recorded in history.jsonl")
+        return json.loads(Path(hist[-1]["summary_path"]).read_text(encoding="utf-8"))
+    if ref == "latest-1":
+        hist = _load_history(work)
+        if len(hist) < 2:
+            raise FileNotFoundError("Need at least two runs in history.jsonl for latest-1")
+        return json.loads(Path(hist[-2]["summary_path"]).read_text(encoding="utf-8"))
+    p = Path(ref)
+    if p.is_file():
+        return json.loads(p.read_text(encoding="utf-8"))
+    candidate = work / "runs" / ref / "summary.json"
+    if candidate.is_file():
+        return json.loads(candidate.read_text(encoding="utf-8"))
+    raise FileNotFoundError(f"Cannot resolve benchmark run reference: {ref}")
+
+
+def _flatten_numeric(obj: Any, prefix: str = "") -> dict[str, float]:
+    out: dict[str, float] = {}
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            key = f"{prefix}.{k}" if prefix else k
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                out[key] = float(v)
+            elif isinstance(v, dict):
+                out.update(_flatten_numeric(v, key))
+    return out
+
+
+def _direction(metric: str) -> str:
+    lower_better = (
+        "latency",
+        "_ms",
+        "failures",
+        "walk_errors",
+        ".fp",
+        ".fn",
+        "exit_code",
+    )
+    if any(tok in metric for tok in lower_better):
+        return "lower_is_better"
+    return "higher_is_better"
+
+
+def compare_runs(work_dir: Path | str, baseline_ref: str, candidate_ref: str) -> dict[str, Any]:
+    """Compare two benchmark summary JSON files and write a 0600 comparison report."""
+    work = guard_work_dir(work_dir)
+    base = _resolve_run_summary(work, baseline_ref)
+    cand = _resolve_run_summary(work, candidate_ref)
+    if base.get("split") != cand.get("split") or base.get("mode") != cand.get("mode"):
+        raise ValueError(
+            f"Incompatible runs: baseline=({base.get('split')},{base.get('mode')}) vs candidate=({cand.get('split')},{cand.get('mode')})"
+        )
+
+    b_nums = _flatten_numeric(base.get("splits", {}))
+    c_nums = _flatten_numeric(cand.get("splits", {}))
+    deltas: dict[str, Any] = {}
+    improved = 0
+    regressed = 0
+    unchanged = 0
+    for key in sorted(set(b_nums) & set(c_nums)):
+        if key.endswith(".numerator") or key.endswith(".denominator") or key.endswith(".file_count"):
+            continue
+        bv, cv = b_nums[key], c_nums[key]
+        diff = round(cv - bv, 6)
+        dir_ = _direction(key)
+        if abs(diff) < 1e-9:
+            status = "unchanged"
+            unchanged += 1
+        elif (dir_ == "higher_is_better" and diff > 0) or (dir_ == "lower_is_better" and diff < 0):
+            status = "improved"
+            improved += 1
+        else:
+            status = "regressed"
+            regressed += 1
+        deltas[key] = {"baseline": bv, "candidate": cv, "delta": diff, "status": status}
+
+    out_path = ensure_private_dir(work / "comparisons") / f"cmp_{base['run_id']}_vs_{cand['run_id']}.json"
+    report = {
+        "harness_version": HARNESS_VERSION,
+        "baseline_run_id": base["run_id"],
+        "candidate_run_id": cand["run_id"],
+        "split": base["split"],
+        "mode": base["mode"],
+        "summary_counts": {"improved": improved, "regressed": regressed, "unchanged": unchanged},
+        "deltas": deltas,
+        "comparison_path": str(out_path),
+    }
+    write_private_json(out_path, report)
+    return report
+
+
+def run_loop(
+    work_dir: Path | str,
+    split: str,
+    mode: str,
+    iterations: int,
+    label: str | None = None,
+    sift_bin: Path | None = None,
+    sift_python: Path | None = None,
+    models_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Run N repeatable benchmark iterations and measure timing variance + accuracy determinism."""
+    if iterations < 1 or iterations > 20:
+        raise ValueError("iterations must be between 1 and 20")
+    work = guard_work_dir(work_dir)
+    runs: list[dict[str, Any]] = []
+    for idx in range(iterations):
+        tag = f"{label}-iter{idx + 1}" if label else f"loop-iter{idx + 1}"
+        runs.append(run_benchmark(work, split=split, mode=mode, label=tag, sift_bin=sift_bin, sift_python=sift_python, models_dir=models_dir))
+
+    # Extract index_ms series and non-speed accuracy snapshots to verify determinism.
+    index_ms_by_key: dict[str, list[float]] = {}
+    acc_snapshots: list[dict[str, float]] = []
+    for r in runs:
+        flat = _flatten_numeric(r.get("splits", {}))
+        acc_only = {k: v for k, v in flat.items() if ".speed." not in k}
+        acc_snapshots.append(acc_only)
+        for k, v in flat.items():
+            if k.endswith(".speed.index_ms"):
+                index_ms_by_key.setdefault(k, []).append(v)
+
+    timing = {
+        k: {
+            "min_ms": round(min(vs), 2),
+            "median_ms": round(statistics.median(vs), 2),
+            "max_ms": round(max(vs), 2),
+        }
+        for k, vs in sorted(index_ms_by_key.items())
+    }
+    deterministic = all(snap == acc_snapshots[0] for snap in acc_snapshots[1:])
+    loop_id = f"loop_{int(time.time() * 1000)}"
+    out_path = ensure_private_dir(work / "loops") / f"{loop_id}.json"
+    report = {
+        "harness_version": HARNESS_VERSION,
+        "loop_id": loop_id,
+        "split": split,
+        "mode": mode,
+        "iterations": iterations,
+        "run_ids": [r["run_id"] for r in runs],
+        "accuracy_deterministic": deterministic,
+        "originals_unchanged_all": all(r["originals_unchanged"] for r in runs),
+        "timing": timing,
+        "loop_report_path": str(out_path),
+    }
+    write_private_json(out_path, report)
+    return report
